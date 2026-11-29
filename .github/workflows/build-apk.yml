@@ -61,11 +61,11 @@ jobs:
           tag_name: v2.2-turbo
           name: "LAN Link 2.2 Turbo (1Gbps · 1000Hz Chuột & Phím Rời)"
           body: |
-            ### LAN Link 2.2 Turbo cho Android & Máy Tính Bảng
-            - **Chuột & bàn phím vật lý 1000Hz Zero-GC**: Hỗ trợ đủ 5 nút chuột (`Trái/Phải/Giữa/Back/Forward`), con lăn dọc/ngang và 104+ phím cơ chuẩn Windows `VK_*` độ trễ 0ms.
-            - **Cô lập ngoại vi 100% (`Pointer Capture` + `Key Interceptor`)**: Khóa gọn trỏ chuột và chặn toàn bộ phím tắt (`Esc`, `Tab`, `Alt+Tab`, `Win`, chuột phải Back) không ảnh hưởng tới máy tính bảng; tự ẩn bàn phím ảo khi đã gắn bàn phím rời (`Ctrl+Alt+Esc` để tạm mở khóa nhanh khi cần).
-            - **Cụm nút cuộn nổi trên màn hình (`▲ ⇅ ▼` + Chuột giữa)**: Hỗ trợ bấm/nhấn giữ cuộn trang liên tục, dải vuốt con lăn mượt và chạm giữa để bấm chuột giữa, kéo thả tới mọi vị trí.
-            - **1Gbps 60 FPS đa luồng & chấm tròn trạng thái gọn**: Giải mã 4K song song, đệm mạng 8MB, ẩn hoàn toàn thanh tiêu đề.
+            ### LAN Link 2.2 Turbo cho Android & Máy Tính Bảng (2 chiều PC ↔ MTB)
+            - **Dùng Chuột & Bàn phím trên PC điều khiển thẳng Máy tính bảng**: Không cần gắn chuột/phím vào MTB — PC tự nhận thấy MTB trong LAN, hiển thị con trỏ sắc nét + HUD phím trực tiếp trên cả PC và MTB (hỗ trợ gõ tiếng Việt Unikey từ PC, Chuột phải = Back, Chuột giữa = Home, con lăn cuộn trang mượt).
+            - **Nhấn / Nhấp đúp `.apk` trên PC cài thẳng vào MTB**: Bấm `📦 Cài APK`, kéo-thả hoặc nhấp đúp bất kỳ file `.apk` nào trên Windows để truyền 1Gbps và bật bảng cài đặt ngay trên MTB.
+            - **Hiển thị rõ nét chuột & bàn phím PC trên MTB**: Vẽ con trỏ độ phân giải cao (mũi tên, chữ I, vòng sáng Click) + HUD phím theo thời gian thực kể cả khi cầm chuột/phím cắm ở PC.
+            - **Chuột & bàn phím rời 1000Hz + Cô lập ngoại vi + Cụm nút cuộn nổi (`▲ ⇅ ▼`)**.
           files: LanLink-2.2-Turbo.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

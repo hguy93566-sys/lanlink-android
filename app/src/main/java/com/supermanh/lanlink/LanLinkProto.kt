@@ -270,6 +270,7 @@ object LanLinkProto {
 
     fun discoverLan(timeoutMs: Int = 1100): List<DiscoveredHost> {
         val found = LinkedHashMap<String, DiscoveredHost>()
+        val selfIp = localIpv4()
         val sock = DatagramSocket()
         try {
             sock.broadcast = true
@@ -289,7 +290,7 @@ object LanLinkProto {
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
                         val ip = pkt.address?.hostAddress ?: continue
-                        if (ip.startsWith("127.")) continue
+                        if (ip.startsWith("127.") || (selfIp.isNotEmpty() && ip == selfIp)) continue
                         val j = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
                         if (j.optString("app") == "lanlink") {
                             val rtt = ((System.nanoTime() - tSend) / 1_000_000L).toInt().coerceAtLeast(1)

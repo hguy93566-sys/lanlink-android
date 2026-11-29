@@ -1,19 +1,24 @@
 package com.supermanh.lanlink
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -21,6 +26,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -37,6 +44,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: AppPrefs
     private lateinit var subHeader: TextView
+    private lateinit var permBox: LinearLayout
     private lateinit var scanStatus: TextView
     private lateinit var listBox: LinearLayout
 
@@ -63,9 +71,22 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = AppPrefs(this)
+        LanServer.ensureStarted(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
         buildUi()
+        refreshPermBanner()
         renderList()
         mainHandler.postDelayed(autoScanRunnable, 200L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        LanServer.ensureStarted(this)
+        refreshPermBanner()
     }
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
@@ -120,6 +141,17 @@ class MainActivity : AppCompatActivity() {
         bar.addView(makeBtn("⚙ Cài đặt", primary = false) { showSettingsDialog() })
         root.addView(bar)
 
+        // Khung quyền kết nối ngược từ PC -> Máy tính bảng (dùng Chuột/Phím PC thao tác trên MTB + nhấn APK trên PC cài thẳng vào MTB)
+        permBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.WHITE, 11f, Color.parseColor("#CBD5E1"), 1f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(dp(12f), dp(4f), dp(12f), dp(4f))
+            layoutParams = lp
+        }
+        root.addView(permBox)
+
         scanStatus = TextView(this).apply {
             text = "Đang quét tìm máy tính chung Wi-Fi..."
             setTextColor(Color.parseColor("#6E7785"))
@@ -137,6 +169,80 @@ class MainActivity : AppCompatActivity() {
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         setContentView(root)
+    }
+
+    private fun refreshPermBanner() {
+        permBox.removeAllViews()
+        val accOk = LanControlService.isEnabled(this)
+        val scrOk = ScreenCaptureHolder.hasProjection()
+        val apkOk = ApkInstaller.canInstallPackages(this)
+
+        val head = TextView(this).apply {
+            text = "🖥 Điều khiển từ PC & Nhận cài APK (máy tính tự thấy MTB này trong LAN)"
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        permBox.addView(head)
+
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(6f), 0, 0)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun makePermChip(label: String, ok: Boolean, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = (if (ok) "✔ " else "⚡ ") + label
+                setTextColor(if (ok) Color.parseColor("#166534") else Color.parseColor("#9A3412"))
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                background = roundBg(
+                    if (ok) Color.parseColor("#DCFCE7") else Color.parseColor("#FFEDD5"),
+                    8f,
+                    if (ok) Color.parseColor("#86EFAC") else Color.parseColor("#FDBA74"),
+                    1f
+                )
+                setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.marginEnd = dp(6f)
+                layoutParams = lp
+                setOnClickListener { onClick() }
+            }
+        }
+
+        row.addView(makePermChip(if (accOk) "Chuột & Phím PC: Bật" else "Bật Chuột & Phím từ PC", accOk) {
+            Toast.makeText(
+                this,
+                "Tìm 'LAN Link · Điều khiển từ chuột & phím PC' rồi gạt BẬT 1 lần!",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {}
+        })
+
+        row.addView(makePermChip(if (scrOk) "Truyền màn sang PC: Bật" else "Bật Truyền màn sang PC", scrOk) {
+            try {
+                startActivity(Intent(this, ScreenGrantActivity::class.java))
+            } catch (_: Exception) {}
+        })
+
+        row.addView(makePermChip(if (apkOk) "Nhận cài APK từ PC: Bật" else "Cấp quyền Cài APK từ PC", apkOk) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                } catch (_: Exception) {}
+            } else {
+                Toast.makeText(this, "Máy đã hỗ trợ cài APK trực tiếp!", Toast.LENGTH_SHORT).show()
+            }
+        })
+
+        chipScroll.addView(row)
+        permBox.addView(chipScroll)
     }
 
     private fun makeBtn(label: String, primary: Boolean, onClick: () -> Unit): TextView {

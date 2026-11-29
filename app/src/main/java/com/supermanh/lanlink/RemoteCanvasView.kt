@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +57,12 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var curX: Float = 960f
     private var curY: Float = 540f
     private var cursorInitialized = false
+    private var lastSrvCurX: Int = -1
+    private var lastSrvCurY: Int = -1
+    private var lastLocalInputMs: Long = 0L
+    private var srvCursorType: String = "a"
+    private var srvMouseMask: Int = 0
+    private var srvKeyBadge: String = ""
 
     // Trạng thái chuột vật lý gắn ngoài
     var pointerCaptured: Boolean = false
@@ -69,19 +77,41 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var panX = 0f
     private var panY = 0f
 
-    // Vẽ con trỏ nội bộ 120Hz (độ trễ thị giác 0ms khi khóa chuột vật lý hoặc dùng Touchpad)
+    // Vẽ con trỏ PC sắc nét 120Hz (hỗ trợ mũi tên, con trỏ chữ I, vòng sáng Click & HUD bàn phím PC)
+    private val density = resources.displayMetrics.density.coerceAtLeast(1f)
     private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.FILL
+        setShadowLayer(3.5f * density, 1f * density, 1.5f * density, Color.argb(175, 0, 0, 0))
     }
     private val cursorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
+        color = Color.rgb(12, 16, 24)
         style = Paint.Style.STROKE
-        strokeWidth = 2.2f
+        strokeWidth = 2.0f * density
+        strokeJoin = Paint.Join.ROUND
     }
+    private val clickRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFD600")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * density
+    }
+    private val hudBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val hudBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+    }
+    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 12.5f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private val hudRect = RectF()
     private val cursorPath = Path()
 
-    private val density = resources.displayMetrics.density.coerceAtLeast(1f)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -205,6 +235,7 @@ class RemoteCanvasView @JvmOverloads constructor(
     private fun handleCapturedMouse(ev: MotionEvent): Boolean {
         if (viewOnly) return true
         hwMouseSeen = true
+        lastLocalInputMs = System.currentTimeMillis()
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
                 var dx = 0f
@@ -317,16 +348,39 @@ class RemoteCanvasView @JvmOverloads constructor(
         }
     })
 
-    fun updateFrame(bmp: Bitmap, sw: Int, sh: Int, srvCurX: Int?, srvCurY: Int?) {
+    fun updateFrame(
+        bmp: Bitmap,
+        sw: Int,
+        sh: Int,
+        srvCurX: Int?,
+        srvCurY: Int?,
+        curType: String = "a",
+        mouseMask: Int = 0,
+        keyBadge: String = ""
+    ) {
         remoteSw = sw.coerceAtLeast(1)
         remoteSh = sh.coerceAtLeast(1)
+        srvCursorType = curType
+        srvMouseMask = mouseMask
+        srvKeyBadge = keyBadge
         if (!cursorInitialized) {
             curX = (srvCurX ?: (remoteSw / 2)).toFloat()
             curY = (srvCurY ?: (remoteSh / 2)).toFloat()
+            lastSrvCurX = srvCurX ?: -1
+            lastSrvCurY = srvCurY ?: -1
             cursorInitialized = true
-        } else if (!isTouchpad && !pointerCaptured && !hwMouseSeen && srvCurX != null && srvCurY != null) {
-            curX = srvCurX.toFloat()
-            curY = srvCurY.toFloat()
+        } else if (srvCurX != null && srvCurY != null) {
+            val srvMoved = (srvCurX != lastSrvCurX || srvCurY != lastSrvCurY)
+            lastSrvCurX = srvCurX
+            lastSrvCurY = srvCurY
+            // Đồng bộ tức thì khi người dùng cầm chuột cắm trực tiếp ở PC di chuyển
+            if (srvMoved && (System.currentTimeMillis() - lastLocalInputMs) > 120L) {
+                curX = srvCurX.toFloat()
+                curY = srvCurY.toFloat()
+            } else if (!isTouchpad && !pointerCaptured && !hwMouseSeen) {
+                curX = srvCurX.toFloat()
+                curY = srvCurY.toFloat()
+            }
         }
         synchronized(bmpLock) {
             frameBmp = bmp
@@ -411,24 +465,66 @@ class RemoteCanvasView @JvmOverloads constructor(
                 canvas.drawBitmap(bmp, drawMatrix, bmpPaint)
             }
         }
-        if (pointerCaptured || hwMouseSeen || isTouchpad || viewOnly) {
+        // Luôn hiển thị rõ nét con trỏ chuột PC (kể cả khi dùng chuột cắm ở PC, không gắn vào MTB)
+        if (cursorInitialized && srvCursorType != "hide") {
             val (vx, vy) = remoteToView(curX, curY)
-            val sz = 5.5f * density
+            val anyBtn = hwBtnMask or srvMouseMask
+            if (anyBtn != 0) {
+                clickRingPaint.color = if ((anyBtn and 1) != 0) Color.parseColor("#FFD600") else Color.parseColor("#00E5FF")
+                canvas.drawCircle(vx, vy, 12f * density, clickRingPaint)
+            }
+            val sz = 6.2f * density
             cursorPath.reset()
-            cursorPath.moveTo(vx, vy)
-            cursorPath.lineTo(vx, vy + sz * 3.1f)
-            cursorPath.lineTo(vx + sz * 0.85f, vy + sz * 2.35f)
-            cursorPath.lineTo(vx + sz * 1.45f, vy + sz * 3.6f)
-            cursorPath.lineTo(vx + sz * 1.95f, vy + sz * 3.35f)
-            cursorPath.lineTo(vx + sz * 1.35f, vy + sz * 2.15f)
-            cursorPath.lineTo(vx + sz * 2.35f, vy + sz * 2.15f)
-            cursorPath.close()
-            canvas.drawPath(cursorPath, cursorFill)
-            canvas.drawPath(cursorPath, cursorStroke)
+            if (srvCursorType == "t") {
+                // Con trỏ chữ I rõ nét khi đặt ở ô nhập văn bản trên PC
+                val halfH = sz * 1.6f
+                val barW = sz * 0.65f
+                canvas.drawLine(vx - barW, vy - halfH, vx + barW, vy - halfH, cursorStroke)
+                canvas.drawLine(vx - barW, vy + halfH, vx + barW, vy + halfH, cursorStroke)
+                canvas.drawLine(vx, vy - halfH, vx, vy + halfH, cursorStroke)
+                val innerI = Paint(cursorFill).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1.4f * density
+                }
+                canvas.drawLine(vx - barW, vy - halfH, vx + barW, vy - halfH, innerI)
+                canvas.drawLine(vx - barW, vy + halfH, vx + barW, vy + halfH, innerI)
+                canvas.drawLine(vx, vy - halfH, vx, vy + halfH, innerI)
+            } else {
+                // Mũi tên chuẩn sắc nét độ tương phản cao
+                cursorPath.moveTo(vx, vy)
+                cursorPath.lineTo(vx, vy + sz * 3.15f)
+                cursorPath.lineTo(vx + sz * 0.88f, vy + sz * 2.38f)
+                cursorPath.lineTo(vx + sz * 1.48f, vy + sz * 3.62f)
+                cursorPath.lineTo(vx + sz * 2.0f, vy + sz * 3.36f)
+                cursorPath.lineTo(vx + sz * 1.40f, vy + sz * 2.15f)
+                cursorPath.lineTo(vx + sz * 2.40f, vy + sz * 2.15f)
+                cursorPath.close()
+                canvas.drawPath(cursorPath, cursorFill)
+                canvas.drawPath(cursorPath, cursorStroke)
+            }
+        }
+
+        // Hiển thị rõ nét HUD phím & chuột đang thao tác ở PC
+        if (srvKeyBadge.isNotEmpty()) {
+            val label = "⌨ PC: $srvKeyBadge"
+            val tw = hudTextPaint.measureText(label)
+            val px = 12f * density
+            val py = 7f * density
+            val bw = tw + px * 2f
+            val bh = hudTextPaint.textSize + py * 2f
+            val bx = (width - bw) * 0.5f
+            val by = (height - bh - 14f * density).coerceAtLeast(8f * density)
+            hudRect.set(bx, by, bx + bw, by + bh)
+            canvas.drawRoundRect(hudRect, 12f * density, 12f * density, hudBgPaint)
+            canvas.drawRoundRect(hudRect, 12f * density, 12f * density, hudBorderPaint)
+            val fm = hudTextPaint.fontMetrics
+            val ty = by + (bh - (fm.descent - fm.ascent)) * 0.5f - fm.ascent
+            canvas.drawText(label, bx + px, ty, hudTextPaint)
         }
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        lastLocalInputMs = System.currentTimeMillis()
         // Nếu sự kiện đến từ chuột vật lý khi chưa khóa Pointer Capture -> xử lý chuẩn chuột, khóa lại ngay và không gây Back!
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
             (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE

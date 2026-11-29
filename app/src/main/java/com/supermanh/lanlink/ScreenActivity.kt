@@ -112,6 +112,7 @@ class ScreenActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = AppPrefs(this)
+        LanServer.ensureStarted(this)
 
         host = intent.getStringExtra("host") ?: ""
         port = intent.getIntExtra("port", LanLinkProto.PORT)
@@ -1413,6 +1414,9 @@ class ScreenActivity : AppCompatActivity() {
                                 val curArr = h.optJSONArray("cur")
                                 val srvCx = if (curArr != null && curArr.length() >= 2) curArr.optInt(0) else null
                                 val srvCy = if (curArr != null && curArr.length() >= 2) curArr.optInt(1) else null
+                                val srvCt = h.optString("ct", "a")
+                                val srvMb = h.optInt("mb", 0)
+                                val srvKb = h.optString("kb", "")
 
                                 val rects = h.optJSONArray("r")
                                 if (rects != null && rects.length() > 0) {
@@ -1469,7 +1473,7 @@ class ScreenActivity : AppCompatActivity() {
                                     bytesAcc += msg.payloadLen
                                 }
                                 if (fullBmp != null) {
-                                    canvasView.updateFrame(fullBmp!!, sw, sh, srvCx, srvCy)
+                                    canvasView.updateFrame(fullBmp!!, sw, sh, srvCx, srvCy, srvCt, srvMb, srvKb)
                                 }
 
                                 val dt = System.currentTimeMillis() - statT0

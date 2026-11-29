@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LAN Link</string>
+    <string name="acc_service_label">LAN Link · Điều khiển từ chuột &amp; phím PC</string>
+    <string name="acc_service_desc">Cho phép dùng chuột và bàn phím từ máy tính (LAN Link) để thao tác trực tiếp trên máy tính bảng Android này.</string>
+</resources>

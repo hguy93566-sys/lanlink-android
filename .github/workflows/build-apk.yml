@@ -59,14 +59,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.2-turbo
-          name: "LAN Link 2.2 Turbo (1Gbps 60FPS)"
+          name: "LAN Link 2.2 Turbo (1Gbps · 1000Hz Chuột & Phím Rời)"
           body: |
-            ### LAN Link 2.2 Turbo cho Android
-            - **1Gbps 60 FPS đa luồng**: Giải mã khung hình song song, đệm mạng 8MB, mượt & nét tối đa trên màn 4K.
-            - **Chuột & Touchpad gia tốc**: Chỉnh tốc độ chuột trực tiếp (0.5x – 3.5x), di chậm chính xác từng pixel, vuốt nhanh lướt hết màn 4K.
-            - **Phím cảm ứng nhạy**: Phản hồi rung nhẹ, nhấn giữ tự lặp phím (Backspace, mũi tên, Space, Enter), giữ tổ hợp Ctrl/Alt/Shift/Win.
-            - **Giao diện gọn tuyệt đối**: Ẩn hoàn toàn thanh tiêu đề đỏ, chỉ hiện **chấm tròn nhỏ xanh/đỏ** báo kết nối.
-            - **Tự bật bàn phím ảo**: Chạm vào ô gõ chữ trên PC tự động bật bàn phím tiếng Việt trên Android (hỗ trợ gõ Telex/VNI thời gian thực).
+            ### LAN Link 2.2 Turbo cho Android & Máy Tính Bảng
+            - **Chuột & bàn phím vật lý 1000Hz Zero-GC**: Hỗ trợ đủ 5 nút chuột (`Trái/Phải/Giữa/Back/Forward`), con lăn dọc/ngang và 104+ phím cơ chuẩn Windows `VK_*` độ trễ 0ms.
+            - **Cô lập ngoại vi 100% (`Pointer Capture` + `Key Interceptor`)**: Khóa gọn trỏ chuột và chặn toàn bộ phím tắt (`Esc`, `Tab`, `Alt+Tab`, `Win`, chuột phải Back) không ảnh hưởng tới máy tính bảng; tự ẩn bàn phím ảo khi đã gắn bàn phím rời (`Ctrl+Alt+Esc` để tạm mở khóa nhanh khi cần).
+            - **Cụm nút cuộn nổi trên màn hình (`▲ ⇅ ▼` + Chuột giữa)**: Hỗ trợ bấm/nhấn giữ cuộn trang liên tục, dải vuốt con lăn mượt và chạm giữa để bấm chuột giữa, kéo thả tới mọi vị trí.
+            - **1Gbps 60 FPS đa luồng & chấm tròn trạng thái gọn**: Giải mã 4K song song, đệm mạng 8MB, ẩn hoàn toàn thanh tiêu đề.
           files: LanLink-2.2-Turbo.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

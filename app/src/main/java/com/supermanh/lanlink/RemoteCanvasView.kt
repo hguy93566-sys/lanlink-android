@@ -7,11 +7,12 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
-import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -21,7 +22,9 @@ import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * Khung hiển thị màn hình máy tính 60 FPS phần cứng + bộ điều khiển Chuột / Touchpad có gia tốc mượt cho màn 4K.
+ * Khung hiển thị màn hình máy tính 60 FPS phần cứng +
+ *  - Chế độ cô lập chuột gắn ngoài (Pointer Capture 1000Hz: khóa gọn trong app, chặn chuột phải thoát app, hỗ trợ đủ 5 nút + con lăn)
+ *  - Chế độ Cảm ứng trực tiếp & Touchpad có gia tốc mượt cho màn 4K.
  */
 class RemoteCanvasView @JvmOverloads constructor(
     context: Context,
@@ -31,9 +34,14 @@ class RemoteCanvasView @JvmOverloads constructor(
     var isTouchpad: Boolean = false
     var viewOnly: Boolean = false
     var mouseSpeed: Float = 1.8f
+    var hwMouseSpeed: Float = 1.3f
+    var hwMouseAccel: Boolean = true
+    var scrollSpeed: Float = 1.25f
+    var isolatePeripherals: Boolean = true
 
     var onMouseMove: ((Int, Int) -> Unit)? = null
-    var onMouseBtn: ((String, Boolean, Int?, Int?) -> Unit)? = null
+    // (btn, down, x, y, fromHwMouse)
+    var onMouseBtn: ((String, Boolean, Int?, Int?, Boolean) -> Unit)? = null
     var onWheel: ((Int, Boolean) -> Unit)? = null
     var onTapCompleted: (() -> Unit)? = null
 
@@ -48,12 +56,20 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var curY: Float = 540f
     private var cursorInitialized = false
 
+    // Trạng thái chuột vật lý gắn ngoài
+    var pointerCaptured: Boolean = false
+        private set
+    private var hwMouseSeen: Boolean = false
+    private var hwBtnMask: Int = 0
+    private var vWheelRem: Float = 0f
+    private var hWheelRem: Float = 0f
+
     // Zoom & pan
     private var zoom = 1.0f
     private var panX = 0f
     private var panY = 0f
 
-    // Cursor drawing
+    // Vẽ con trỏ nội bộ 120Hz (độ trễ thị giác 0ms khi khóa chuột vật lý hoặc dùng Touchpad)
     private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.FILL
@@ -69,7 +85,7 @@ class RemoteCanvasView @JvmOverloads constructor(
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Gesture states
+    // Gesture states (chạm ngón tay)
     private var multiTouch = false
     private var twoFingerTapCandidate = false
     private var twoFingerDownTime = 0L
@@ -90,13 +106,194 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var lastTapY = 0f
     private var doubleTapDrag = false
 
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            defaultFocusHighlightEnabled = false
+            setOnCapturedPointerListener { _, ev -> handleCapturedMouse(ev) }
+        }
+    }
+
+    fun requestHwPointerLock() {
+        if (!isolatePeripherals || viewOnly) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            post {
+                if (hasWindowFocus() && isolatePeripherals && !viewOnly) {
+                    requestFocus()
+                    try { requestPointerCapture() } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    fun releaseHwPointerLock() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pointerCaptured) {
+            try { releasePointerCapture() } catch (_: Exception) {}
+        }
+        pointerCaptured = false
+    }
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        pointerCaptured = hasCapture
+        if (!hasCapture && hwBtnMask != 0) {
+            syncHwButtons(0)
+        }
+        invalidate()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && isolatePeripherals && !viewOnly) {
+            requestHwPointerLock()
+        }
+    }
+
+    private fun syncHwButtons(newMask: Int) {
+        val diff = hwBtnMask xor newMask
+        if (diff == 0) return
+        hwBtnMask = newMask
+        val x = curX.toInt()
+        val y = curY.toInt()
+
+        fun chk(bit: Int, name: String) {
+            if ((diff and bit) != 0) {
+                val isDown = (newMask and bit) != 0
+                onMouseBtn?.invoke(name, isDown, x, y, true)
+            }
+        }
+
+        chk(MotionEvent.BUTTON_PRIMARY, "l")
+        chk(MotionEvent.BUTTON_SECONDARY, "r")
+        chk(MotionEvent.BUTTON_TERTIARY, "m")
+        // Nút hông chuột Back / Forward (hỗ trợ cả mã chuột chuẩn lẫn bút/chuột Bluetooth)
+        val backBits = MotionEvent.BUTTON_BACK or MotionEvent.BUTTON_STYLUS_PRIMARY
+        if ((diff and backBits) != 0) {
+            onMouseBtn?.invoke("x1", (newMask and backBits) != 0, x, y, true)
+        }
+        val fwdBits = MotionEvent.BUTTON_FORWARD or MotionEvent.BUTTON_STYLUS_SECONDARY
+        if ((diff and fwdBits) != 0) {
+            onMouseBtn?.invoke("x2", (newMask and fwdBits) != 0, x, y, true)
+        }
+    }
+
+    private fun handleMouseScroll(ev: MotionEvent) {
+        val vs = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val hs = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (vs != 0f) {
+            vWheelRem += vs * 120f * scrollSpeed
+            val steps = vWheelRem.toInt()
+            if (steps != 0) {
+                vWheelRem -= steps
+                onWheel?.invoke(steps, false)
+            }
+        }
+        if (hs != 0f) {
+            hWheelRem += hs * 120f * scrollSpeed
+            val steps = hWheelRem.toInt()
+            if (steps != 0) {
+                hWheelRem -= steps
+                onWheel?.invoke(steps, true)
+            }
+        }
+    }
+
+    /**
+     * Xử lý chuột vật lý ở chế độ Pointer Capture (1000Hz Raw Relative Delta - cô lập 100% khỏi máy tính bảng).
+     */
+    private fun handleCapturedMouse(ev: MotionEvent): Boolean {
+        if (viewOnly) return true
+        hwMouseSeen = true
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                var dx = 0f
+                var dy = 0f
+                val hist = ev.historySize
+                for (h in 0 until hist) {
+                    dx += ev.getHistoricalX(h)
+                    dy += ev.getHistoricalY(h)
+                }
+                dx += ev.x
+                dy += ev.y
+                if (dx != 0f || dy != 0f) {
+                    val screenScale = (remoteSw / 1920f).coerceIn(1.0f, 2.1f)
+                    val mag = hypot(dx, dy)
+                    val accel = if (hwMouseAccel) (1.0f + 0.18f * min(mag / 12f, 2.5f)) else 1.0f
+                    val gain = hwMouseSpeed * screenScale * accel
+                    curX = (curX + dx * gain).coerceIn(0f, (remoteSw - 1).toFloat())
+                    curY = (curY + dy * gain).coerceIn(0f, (remoteSh - 1).toFloat())
+                    autoPanFollowCursor()
+                    onMouseMove?.invoke(curX.toInt(), curY.toInt())
+                    postInvalidateOnAnimation()
+                }
+                syncHwButtons(ev.buttonState)
+            }
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE,
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
+                syncHwButtons(ev.buttonState)
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                handleMouseScroll(ev)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Dự phòng khi tạm mở khóa Pointer Capture (vd đang mở thanh công cụ): vẫn bắt cuộn chuột, di chuột & chặn chuột phải thoát app.
+     */
+    override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
+        val isMouse = (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+            (ev.source and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+        if (isMouse && !viewOnly) {
+            hwMouseSeen = true
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_SCROLL -> {
+                    handleMouseScroll(ev)
+                    return true
+                }
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    val (rx, ry) = viewToRemote(ev.x, ev.y)
+                    curX = rx.toFloat()
+                    curY = ry.toFloat()
+                    onMouseMove?.invoke(rx, ry)
+                    postInvalidateOnAnimation()
+                    return true
+                }
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val (rx, ry) = viewToRemote(ev.x, ev.y)
+                    curX = rx.toFloat()
+                    curY = ry.toFloat()
+                    syncHwButtons(ev.buttonState)
+                    if (isolatePeripherals && (ev.buttonState and MotionEvent.BUTTON_PRIMARY) != 0) {
+                        requestHwPointerLock()
+                    }
+                    return true
+                }
+            }
+        }
+        return super.onGenericMotionEvent(ev)
+    }
+
+    private fun autoPanFollowCursor() {
+        if (zoom <= 1.03f) return
+        val (vx, vy) = remoteToView(curX, curY)
+        val margin = 36f * density
+        if (vx < margin) panX += (margin - vx)
+        else if (vx > width - margin) panX -= (vx - (width - margin))
+        if (vy < margin) panY += (margin - vy)
+        else if (vy > height - margin) panY -= (vy - (height - margin))
+        clampPan()
+    }
+
     private val longPressRunnable = Runnable {
         if (!viewOnly && !multiTouch && !movedBeyondSlop && !draggingLeft) {
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             val (rx, ry) = if (isTouchpad) Pair(curX.toInt(), curY.toInt()) else viewToRemote(downViewX, downViewY)
-            onMouseBtn?.invoke("r", true, rx, ry)
-            onMouseBtn?.invoke("r", false, rx, ry)
-            movedBeyondSlop = true // consume tap
+            onMouseBtn?.invoke("r", true, rx, ry, false)
+            onMouseBtn?.invoke("r", false, rx, ry, false)
+            movedBeyondSlop = true
         }
     }
 
@@ -127,7 +324,7 @@ class RemoteCanvasView @JvmOverloads constructor(
             curX = (srvCurX ?: (remoteSw / 2)).toFloat()
             curY = (srvCurY ?: (remoteSh / 2)).toFloat()
             cursorInitialized = true
-        } else if (!isTouchpad && srvCurX != null && srvCurY != null) {
+        } else if (!isTouchpad && !pointerCaptured && !hwMouseSeen && srvCurX != null && srvCurY != null) {
             curX = srvCurX.toFloat()
             curY = srvCurY.toFloat()
         }
@@ -136,6 +333,8 @@ class RemoteCanvasView @JvmOverloads constructor(
         }
         postInvalidateOnAnimation()
     }
+
+    fun currentCursor(): Pair<Int, Int> = Pair(curX.toInt(), curY.toInt())
 
     fun resetZoom() {
         zoom = 1.0f
@@ -212,7 +411,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                 canvas.drawBitmap(bmp, drawMatrix, bmpPaint)
             }
         }
-        if (isTouchpad || viewOnly) {
+        if (pointerCaptured || hwMouseSeen || isTouchpad || viewOnly) {
             val (vx, vy) = remoteToView(curX, curY)
             val sz = 5.5f * density
             cursorPath.reset()
@@ -230,6 +429,28 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        // Nếu sự kiện đến từ chuột vật lý khi chưa khóa Pointer Capture -> xử lý chuẩn chuột, khóa lại ngay và không gây Back!
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
+            (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+        ) {
+            if (viewOnly) return true
+            hwMouseSeen = true
+            val (rx, ry) = viewToRemote(ev.x, ev.y)
+            curX = rx.toFloat()
+            curY = ry.toFloat()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_MOVE -> {
+                    onMouseMove?.invoke(rx, ry)
+                    syncHwButtons(ev.buttonState)
+                    postInvalidateOnAnimation()
+                    if (ev.actionMasked == MotionEvent.ACTION_UP && isolatePeripherals) {
+                        requestHwPointerLock()
+                    }
+                }
+            }
+            return true
+        }
+
         scaleDetector.onTouchEvent(ev)
         val now = ev.eventTime
 
@@ -248,10 +469,9 @@ class RemoteCanvasView @JvmOverloads constructor(
                     val dtTap = now - lastTapTime
                     val nearLastTap = hypot(ev.x - lastTapX, ev.y - lastTapY) < touchSlop * 2.5f
                     if (isTouchpad && dtTap < 280L && nearLastTap) {
-                        // Nhấp đúp giữ và kéo trên Touchpad = kéo thả cửa sổ
                         doubleTapDrag = true
                         draggingLeft = true
-                        onMouseBtn?.invoke("l", true, curX.toInt(), curY.toInt())
+                        onMouseBtn?.invoke("l", true, curX.toInt(), curY.toInt(), false)
                     } else {
                         doubleTapDrag = false
                         mainHandler.postDelayed(longPressRunnable, 310L)
@@ -264,7 +484,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                 if (draggingLeft) {
                     draggingLeft = false
                     doubleTapDrag = false
-                    onMouseBtn?.invoke("l", false, curX.toInt(), curY.toInt())
+                    onMouseBtn?.invoke("l", false, curX.toInt(), curY.toInt(), false)
                 }
                 multiTouch = true
                 if (ev.pointerCount == 2) {
@@ -292,14 +512,12 @@ class RemoteCanvasView @JvmOverloads constructor(
                     }
                     if (!scaleDetector.isInProgress) {
                         if (zoom > 1.03f && !isTouchpad) {
-                            // Khi đang phóng to ở chế độ Chạm trực tiếp: 2 ngón kéo khung nhìn
                             panX += dx
                             panY += dy
                             clampPan()
                             invalidate()
                         } else if (!viewOnly) {
-                            // Vuốt 2 ngón = cuộn chuột siêu mượt
-                            val stepPx = 18f * density
+                            val stepPx = (18f / scrollSpeed.coerceAtLeast(0.5f)) * density
                             twoFingerScrollAccY += dy
                             twoFingerScrollAccX += dx
                             while (abs(twoFingerScrollAccY) >= stepPx) {
@@ -329,7 +547,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                         curX = sx.toFloat()
                         curY = sy.toFloat()
                         draggingLeft = true
-                        onMouseBtn?.invoke("l", true, sx, sy)
+                        onMouseBtn?.invoke("l", true, sx, sy, false)
                     }
                 }
 
@@ -339,22 +557,12 @@ class RemoteCanvasView @JvmOverloads constructor(
                         val ddy = ev.y - lastMoveY
                         val dt = (now - lastMoveTime).coerceAtLeast(1L).toFloat()
                         val velDpMs = (hypot(ddx, ddy) / density) / dt
-                        // Đường cong gia tốc mượt: di chậm chuẩn từng pixel trên 4K, vuốt nhanh lướt toàn màn
                         val screenScale = (remoteSw / 1920f).coerceIn(1.0f, 2.2f)
                         val accel = 1.0f + 0.55f * min(velDpMs, 4.2f)
                         val gain = (mouseSpeed * screenScale * accel) / density * 1.45f
                         curX = (curX + ddx * gain).coerceIn(0f, (remoteSw - 1).toFloat())
                         curY = (curY + ddy * gain).coerceIn(0f, (remoteSh - 1).toFloat())
-                        // Tự lướt khung nhìn theo con trỏ khi đang phóng to
-                        if (zoom > 1.03f) {
-                            val (vx, vy) = remoteToView(curX, curY)
-                            val margin = 36f * density
-                            if (vx < margin) panX += (margin - vx)
-                            else if (vx > width - margin) panX -= (vx - (width - margin))
-                            if (vy < margin) panY += (margin - vy)
-                            else if (vy > height - margin) panY -= (vy - (height - margin))
-                            clampPan()
-                        }
+                        autoPanFollowCursor()
                         onMouseMove?.invoke(curX.toInt(), curY.toInt())
                         invalidate()
                     } else {
@@ -374,8 +582,8 @@ class RemoteCanvasView @JvmOverloads constructor(
                     twoFingerTapCandidate = false
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     val (rx, ry) = if (isTouchpad) Pair(curX.toInt(), curY.toInt()) else viewToRemote(lastFocusX, lastFocusY)
-                    onMouseBtn?.invoke("r", true, rx, ry)
-                    onMouseBtn?.invoke("r", false, rx, ry)
+                    onMouseBtn?.invoke("r", true, rx, ry, false)
+                    onMouseBtn?.invoke("r", false, rx, ry, false)
                 }
             }
 
@@ -386,7 +594,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                         draggingLeft = false
                         doubleTapDrag = false
                         val (rx, ry) = if (isTouchpad) Pair(curX.toInt(), curY.toInt()) else viewToRemote(ev.x, ev.y)
-                        onMouseBtn?.invoke("l", false, rx, ry)
+                        onMouseBtn?.invoke("l", false, rx, ry, false)
                     } else if (!movedBeyondSlop) {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         val (rx, ry) = if (isTouchpad) {
@@ -397,14 +605,15 @@ class RemoteCanvasView @JvmOverloads constructor(
                                 curY = it.second.toFloat()
                             }
                         }
-                        onMouseBtn?.invoke("l", true, rx, ry)
-                        onMouseBtn?.invoke("l", false, rx, ry)
+                        onMouseBtn?.invoke("l", true, rx, ry, false)
+                        onMouseBtn?.invoke("l", false, rx, ry, false)
                         lastTapTime = now
                         lastTapX = ev.x
                         lastTapY = ev.y
                         onTapCompleted?.invoke()
                     }
                 }
+                if (isolatePeripherals) requestHwPointerLock()
                 multiTouch = false
             }
 
@@ -413,7 +622,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                 if (draggingLeft) {
                     draggingLeft = false
                     doubleTapDrag = false
-                    onMouseBtn?.invoke("l", false, curX.toInt(), curY.toInt())
+                    onMouseBtn?.invoke("l", false, curX.toInt(), curY.toInt(), false)
                 }
                 multiTouch = false
             }

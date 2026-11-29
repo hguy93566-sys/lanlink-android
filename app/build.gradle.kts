@@ -11,7 +11,7 @@ android {
         applicationId = "com.supermanh.lanlink"
         minSdk = 24
         targetSdk = 34
-        versionCode = 23
+        versionCode = 24
         versionName = "2.2-Turbo"
     }
 

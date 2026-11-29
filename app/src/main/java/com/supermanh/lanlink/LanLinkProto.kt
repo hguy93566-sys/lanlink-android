@@ -140,6 +140,26 @@ object LanLinkProto {
         }
     }
 
+    /**
+     * Đường gửi siêu tốc không tạo rác bộ nhớ (Zero-GC) cho chuột 1000Hz, con lăn & phím cơ gắn ngoài.
+     */
+    fun sendRawJson(out: OutputStream, asciiJson: String, scratch: ByteArray) {
+        val len = asciiJson.length
+        val buf = if (scratch.size >= 8 + len) scratch else ByteArray(8 + len)
+        buf[0] = ((len ushr 24) and 0xFF).toByte()
+        buf[1] = ((len ushr 16) and 0xFF).toByte()
+        buf[2] = ((len ushr 8) and 0xFF).toByte()
+        buf[3] = (len and 0xFF).toByte()
+        buf[4] = 0; buf[5] = 0; buf[6] = 0; buf[7] = 0
+        for (i in 0 until len) {
+            buf[8 + i] = asciiJson[i].code.toByte()
+        }
+        synchronized(out) {
+            out.write(buf, 0, 8 + len)
+            out.flush()
+        }
+    }
+
     fun recvExact(inp: InputStream, n: Int, reuseBuf: ByteArray? = null): ByteArray {
         if (n <= 0) return ByteArray(0)
         val buf = if (reuseBuf != null && reuseBuf.size >= n) reuseBuf else ByteArray(n)
@@ -517,6 +537,26 @@ class AppPrefs(ctx: Context) {
     var mouseSpeed: Float
         get() = sp.getFloat("mouse_speed", 1.8f)
         set(v) = sp.edit().putFloat("mouse_speed", v.coerceIn(0.4f, 4.0f)).apply()
+
+    var hwMouseSpeed: Float
+        get() = sp.getFloat("hw_mouse_speed", 1.3f)
+        set(v) = sp.edit().putFloat("hw_mouse_speed", v.coerceIn(0.3f, 3.5f)).apply()
+
+    var hwMouseAccel: Boolean
+        get() = sp.getBoolean("hw_mouse_accel", true)
+        set(v) = sp.edit().putBoolean("hw_mouse_accel", v).apply()
+
+    var scrollSpeed: Float
+        get() = sp.getFloat("scroll_speed", 1.25f)
+        set(v) = sp.edit().putFloat("scroll_speed", v.coerceIn(0.4f, 3.5f)).apply()
+
+    var showScrollPad: Boolean
+        get() = sp.getBoolean("show_scroll_pad", true)
+        set(v) = sp.edit().putBoolean("show_scroll_pad", v).apply()
+
+    var isolatePeripherals: Boolean
+        get() = sp.getBoolean("isolate_peripherals", true)
+        set(v) = sp.edit().putBoolean("isolate_peripherals", v).apply()
 
     var autoIme: Boolean
         get() = sp.getBoolean("auto_ime", true)

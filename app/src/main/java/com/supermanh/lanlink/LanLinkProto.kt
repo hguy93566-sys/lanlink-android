@@ -174,7 +174,12 @@ object LanLinkProto {
 
     data class WireMsg(val header: JSONObject, val payload: ByteArray, val payloadLen: Int)
 
-    fun recvMsg(inp: InputStream, hdrBuf8: ByteArray = ByteArray(8), payloadBuf: ByteArray? = null): WireMsg {
+    fun recvMsg(
+        inp: InputStream,
+        hdrBuf8: ByteArray = ByteArray(8),
+        payloadBuf: ByteArray? = null,
+        hdrJsonBuf: ByteArray? = null
+    ): WireMsg {
         recvExact(inp, 8, hdrBuf8)
         val bb = ByteBuffer.wrap(hdrBuf8).order(ByteOrder.BIG_ENDIAN)
         val hl = bb.int
@@ -182,7 +187,7 @@ object LanLinkProto {
         if (hl < 0 || hl > 64 * 1024 * 1024 || pl < 0 || pl > 256 * 1024 * 1024) {
             throw IllegalStateException("Gói tin không hợp lệ")
         }
-        val hb = recvExact(inp, hl)
+        val hb = recvExact(inp, hl, hdrJsonBuf)
         val j = JSONObject(String(hb, 0, hl, Charsets.UTF_8))
         val pb = if (pl > 0) recvExact(inp, pl, payloadBuf) else ByteArray(0)
         return WireMsg(j, pb, pl)
@@ -268,22 +273,34 @@ object LanLinkProto {
         return set
     }
 
-    fun discoverLan(timeoutMs: Int = 1100): List<DiscoveredHost> {
+    fun discoverLan(
+        timeoutMs: Int = 650,
+        knownIps: Collection<String> = emptyList(),
+        onFastHit: ((DiscoveredHost) -> Unit)? = null
+    ): List<DiscoveredHost> {
         val found = LinkedHashMap<String, DiscoveredHost>()
         val selfIp = localIpv4()
         val sock = DatagramSocket()
         try {
             sock.broadcast = true
-            sock.soTimeout = 180
-            val targets = broadcastTargets()
-            repeat(2) {
+            sock.soTimeout = 110
+            val targets = LinkedHashSet<InetAddress>()
+            // Ưu tiên bắn thẳng Unicast tới các IP đã từng kết nối -> phản hồi < 3ms kể cả khi Router chặn Broadcast!
+            for (kip in knownIps) {
+                if (kip.isNotBlank() && !kip.startsWith("#") && kip != selfIp) {
+                    try { targets.add(InetAddress.getByName(kip)) } catch (_: Exception) {}
+                }
+            }
+            targets.addAll(broadcastTargets())
+            repeat(2) { round ->
                 val tSend = System.nanoTime()
                 for (dst in targets) {
                     try {
                         sock.send(DatagramPacket(DISC_MSG, DISC_MSG.size, dst, DISC_PORT))
                     } catch (_: Exception) {}
                 }
-                val deadline = System.currentTimeMillis() + (timeoutMs / 2)
+                val sliceMs = if (round == 0) (timeoutMs * 0.45).toLong().coerceAtLeast(140L) else (timeoutMs * 0.55).toLong().coerceAtLeast(160L)
+                val deadline = System.currentTimeMillis() + sliceMs
                 val buf = ByteArray(2048)
                 while (System.currentTimeMillis() < deadline) {
                     try {
@@ -296,17 +313,24 @@ object LanLinkProto {
                             val rtt = ((System.nanoTime() - tSend) / 1_000_000L).toInt().coerceAtLeast(1)
                             val old = found[ip]
                             val bestPing = if (old != null) minOf(rtt, old.pingMs) else rtt
-                            found[ip] = DiscoveredHost(
+                            val dh = DiscoveredHost(
                                 ip = ip,
                                 name = j.optString("name", ip),
                                 port = j.optInt("port", PORT),
                                 pingMs = bestPing,
                                 ver = j.optString("ver", "")
                             )
+                            val isNew = (old == null)
+                            found[ip] = dh
+                            if (isNew) onFastHit?.invoke(dh)
                         }
                     } catch (_: Exception) {
                         // timeout slice
                     }
+                }
+                // Nếu tất cả máy đã lưu đều đã lên đèn xanh ngay vòng 1 -> kết thúc sớm không chờ hết timeout!
+                if (round == 0 && knownIps.isNotEmpty() && knownIps.all { it.startsWith("#") || found.containsKey(it) }) {
+                    break
                 }
             }
         } finally {
@@ -513,7 +537,9 @@ data class SavedHost(
     var name: String,
     var port: Int = LanLinkProto.PORT,
     var password: String = "",
-    var mac: String = ""
+    var mac: String = "",
+    var sep: String = "\\",
+    var lastUsed: Long = 0L
 )
 
 class AppPrefs(ctx: Context) {
@@ -581,7 +607,9 @@ class AppPrefs(ctx: Context) {
                     name = o.optString("name", k),
                     port = o.optInt("port", LanLinkProto.PORT),
                     password = o.optString("password", ""),
-                    mac = o.optString("mac", "")
+                    mac = o.optString("mac", ""),
+                    sep = o.optString("sep", "\\"),
+                    lastUsed = o.optLong("last_used", 0L)
                 )
             }
         } catch (_: Exception) {}
@@ -596,6 +624,8 @@ class AppPrefs(ctx: Context) {
                 put("port", h.port)
                 put("password", h.password)
                 put("mac", h.mac)
+                put("sep", h.sep)
+                put("last_used", h.lastUsed)
             })
         }
         sp.edit().putString("hosts_json", j.toString()).apply()
@@ -607,6 +637,8 @@ class AppPrefs(ctx: Context) {
         if (old != null) {
             if (h.password.isEmpty()) h.password = old.password
             if (h.mac.isEmpty()) h.mac = old.mac
+            if (h.sep == "\\" && old.sep != "\\") h.sep = old.sep
+            if (h.lastUsed == 0L) h.lastUsed = old.lastUsed
         }
         m[h.host] = h
         saveHosts(m)

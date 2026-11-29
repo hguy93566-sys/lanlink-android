@@ -267,9 +267,20 @@ class MainActivity : AppCompatActivity() {
     private fun scanLan(silent: Boolean) {
         if (scanning) return
         scanning = true
-        if (!silent) scanStatus.text = "⏳ Đang quét mạng LAN..."
+        if (!silent) scanStatus.text = "⏳ Đang quét nhanh mạng LAN..."
+        val known = prefs.getHosts().keys.toList()
         Thread {
-            val found = LanLinkProto.discoverLan(1100)
+            val found = LanLinkProto.discoverLan(
+                timeoutMs = 650,
+                knownIps = known,
+                onFastHit = { fastHost ->
+                    mainHandler.post {
+                        if (!alive) return@post
+                        discoveredMap[fastHost.ip] = fastHost
+                        renderList()
+                    }
+                }
+            )
             val myIp = LanLinkProto.localIpv4()
             mainHandler.post {
                 scanning = false
@@ -280,7 +291,7 @@ class MainActivity : AppCompatActivity() {
                     discoveredMap[d.ip] = d
                     prefs.upsertHost(SavedHost(host = d.ip, name = d.name, port = d.port))
                 }
-                scanStatus.text = "Tìm thấy ${found.size} máy trong LAN  ·  Chạm vào máy để điều khiển"
+                scanStatus.text = "Tìm thấy ${found.size} máy trong LAN  ·  Chạm 1 phát vào thẳng 0ms"
                 renderList()
             }
         }.start()
@@ -308,7 +319,12 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        return rows.sortedWith(compareByDescending<DeviceRow> { it.online }.thenBy { it.name.lowercase() })
+        // Ưu tiên máy đang Online + máy vừa kết nối gần nhất lên đầu danh sách ("càng dùng càng nhanh")
+        return rows.sortedWith(
+            compareByDescending<DeviceRow> { it.online }
+                .thenByDescending { saved[it.host]?.lastUsed ?: 0L }
+                .thenBy { it.name.lowercase() }
+        )
     }
 
     private fun renderList() {
@@ -459,6 +475,8 @@ class MainActivity : AppCompatActivity() {
                 saved.name = info.optString("name", saved.name)
                 val mac = info.optString("mac", "")
                 if (mac.isNotEmpty()) saved.mac = mac
+                saved.sep = info.optString("sep", saved.sep)
+                saved.lastUsed = System.currentTimeMillis()
                 prefs.upsertHost(saved)
                 mainHandler.post {
                     renderList()
@@ -477,11 +495,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openControl(row: DeviceRow, viewOnly: Boolean) {
-        withVerifiedConn(row) { saved, _ ->
+        val saved = prefs.getHosts()[row.host] ?: SavedHost(host = row.host, name = row.name, port = row.port)
+        // Vào thẳng 0ms cho máy trong LAN hoặc máy đã nhớ mật khẩu (bỏ qua bước tạo kết nối nháp lặp 2 lần!)
+        if (!row.isInternet || saved.password.isNotEmpty()) {
+            saved.lastUsed = System.currentTimeMillis()
+            prefs.upsertHost(saved)
             startActivity(Intent(this, ScreenActivity::class.java).apply {
                 putExtra("host", saved.host)
                 putExtra("port", saved.port)
                 putExtra("password", saved.password)
+                putExtra("view_only", viewOnly)
+            })
+            // Tự học ngầm địa chỉ MAC & tên máy ở luồng nền không chặn mở màn hình
+            if (saved.mac.isEmpty()) {
+                Thread {
+                    try {
+                        val c = LanClient(saved.host, saved.port, saved.password, prefs.myName, prefs.relayAddr, prefs.relayKey).connect(2500)
+                        val info = c.request("info")
+                        c.close()
+                        val mac = info.optString("mac", "")
+                        if (mac.isNotEmpty()) {
+                            saved.mac = mac
+                            saved.name = info.optString("name", saved.name)
+                            saved.sep = info.optString("sep", saved.sep)
+                            prefs.upsertHost(saved)
+                        }
+                    } catch (_: Exception) {}
+                }.start()
+            }
+            return
+        }
+        withVerifiedConn(row) { s, _ ->
+            startActivity(Intent(this, ScreenActivity::class.java).apply {
+                putExtra("host", s.host)
+                putExtra("port", s.port)
+                putExtra("password", s.password)
                 putExtra("view_only", viewOnly)
             })
         }

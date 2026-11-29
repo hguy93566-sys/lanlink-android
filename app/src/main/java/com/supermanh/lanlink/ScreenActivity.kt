@@ -1316,13 +1316,43 @@ class ScreenActivity : AppCompatActivity() {
         }
     }
 
+    private class DecodeSlot {
+        val tempBuf = ByteArray(64 * 1024)
+        var reusableBmp: Bitmap? = null
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = true
+            inTempStorage = tempBuf
+        }
+
+        fun decode(raw: ByteArray, offset: Int, length: Int): Bitmap? {
+            opts.inBitmap = reusableBmp
+            return try {
+                val b = BitmapFactory.decodeByteArray(raw, offset, length, opts)
+                if (b != null && (reusableBmp == null || b.allocationByteCount >= (reusableBmp?.allocationByteCount ?: 0))) {
+                    reusableBmp = b
+                }
+                b
+            } catch (_: IllegalArgumentException) {
+                opts.inBitmap = null
+                val b = BitmapFactory.decodeByteArray(raw, offset, length, opts)
+                if (b != null) reusableBmp = b
+                b
+            }
+        }
+    }
+
+    private val sliceSlots = Array(24) { DecodeSlot() }
+
     private fun startStreamThread() {
         Thread({
             try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
             val hdr8 = ByteArray(8)
-            var payloadBuf = ByteArray(4 * 1024 * 1024)
-            var fullBmp: Bitmap? = null
-            var fullCanvas: Canvas? = null
+            val hdrJsonBuf = ByteArray(16 * 1024)
+            var payloadBuf = ByteArray(6 * 1024 * 1024)
+            var frontBmp: Bitmap? = null
+            var backBmp: Bitmap? = null
+            var backCanvas: Canvas? = null
             val dstRect = Rect()
             val isLanTarget = !LanLinkProto.isRelayHost(host)
 
@@ -1338,7 +1368,7 @@ class ScreenActivity : AppCompatActivity() {
                         myName = prefs.myName,
                         relayAddr = prefs.relayAddr,
                         relayKey = prefs.relayKey
-                    ).connect(if (isLanTarget) 3500 else 7000)
+                    ).connect(if (isLanTarget) 2800 else 6500)
 
                     val req = JSONObject().apply {
                         put("op", "screen")
@@ -1349,7 +1379,7 @@ class ScreenActivity : AppCompatActivity() {
                         put("clip_auto", false)
                     }
                     LanLinkProto.sendMsg(c.out, req)
-                    val okResp = LanLinkProto.recvMsg(c.inp, hdr8).header
+                    val okResp = LanLinkProto.recvMsg(c.inp, hdr8, null, hdrJsonBuf).header
                     if (!okResp.optBoolean("ok")) {
                         val err = okResp.optString("err", "Máy tính từ chối phiên màn hình")
                         mainHandler.post {
@@ -1382,7 +1412,7 @@ class ScreenActivity : AppCompatActivity() {
                             enqueueCmd(JSONObject().put("t", "ping").put("ts", now / 1000.0))
                         }
 
-                        val msg = LanLinkProto.recvMsg(c.inp, hdr8, payloadBuf)
+                        val msg = LanLinkProto.recvMsg(c.inp, hdr8, payloadBuf, hdrJsonBuf)
                         if (msg.payload.size > payloadBuf.size) {
                             payloadBuf = msg.payload
                         }
@@ -1420,24 +1450,25 @@ class ScreenActivity : AppCompatActivity() {
 
                                 val rects = h.optJSONArray("r")
                                 if (rects != null && rects.length() > 0) {
-                                    if (fullBmp == null || fullBmp.width != w || fullBmp.height != hPx) {
-                                        fullBmp?.recycle()
-                                        fullBmp = Bitmap.createBitmap(w, hPx, Bitmap.Config.ARGB_8888)
-                                        fullCanvas = Canvas(fullBmp!!)
+                                    if (frontBmp == null || frontBmp.width != w || frontBmp.height != hPx) {
+                                        frontBmp?.recycle()
+                                        backBmp?.recycle()
+                                        frontBmp = Bitmap.createBitmap(w, hPx, Bitmap.Config.ARGB_8888)
+                                        backBmp = Bitmap.createBitmap(w, hPx, Bitmap.Config.ARGB_8888)
+                                        backCanvas = Canvas(backBmp!!)
+                                    } else {
+                                        // Chép nền trước sang bộ đệm sau để UI 120Hz đọc frontBmp không bao giờ bị xé hình (Zero-Tearing)
+                                        backCanvas!!.drawBitmap(frontBmp!!, 0f, 0f, null)
                                     }
                                     val count = rects.length()
                                     val raw = msg.payload
                                     if (count == 1) {
                                         val r = rects.getJSONArray(0)
                                         val len = r.getInt(4)
-                                        val opts = BitmapFactory.Options().apply {
-                                            inPreferredConfig = Bitmap.Config.ARGB_8888
-                                        }
-                                        val patch = BitmapFactory.decodeByteArray(raw, 0, len, opts)
+                                        val patch = sliceSlots[0].decode(raw, 0, len)
                                         if (patch != null) {
                                             dstRect.set(r.getInt(0), r.getInt(1), r.getInt(2), r.getInt(3))
-                                            fullCanvas!!.drawBitmap(patch, null, dstRect, null)
-                                            patch.recycle()
+                                            backCanvas!!.drawBitmap(patch, null, dstRect, null)
                                         }
                                     } else {
                                         val tasks = ArrayList<Callable<Pair<IntArray, Bitmap?>>>(count)
@@ -1450,12 +1481,10 @@ class ScreenActivity : AppCompatActivity() {
                                             val y1 = r.getInt(3)
                                             val len = r.getInt(4)
                                             val sliceOff = pos
+                                            val slotIdx = i % sliceSlots.size
                                             pos += len
                                             tasks.add(Callable {
-                                                val opts = BitmapFactory.Options().apply {
-                                                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                                                }
-                                                val b = BitmapFactory.decodeByteArray(raw, sliceOff, len, opts)
+                                                val b = sliceSlots[slotIdx].decode(raw, sliceOff, len)
                                                 Pair(intArrayOf(x0, y0, x1, y1), b)
                                             })
                                         }
@@ -1464,16 +1493,20 @@ class ScreenActivity : AppCompatActivity() {
                                             val (coords, patch) = f.get()
                                             if (patch != null) {
                                                 dstRect.set(coords[0], coords[1], coords[2], coords[3])
-                                                fullCanvas!!.drawBitmap(patch, null, dstRect, null)
-                                                patch.recycle()
+                                                backCanvas!!.drawBitmap(patch, null, dstRect, null)
                                             }
                                         }
                                     }
+                                    // Đảo buffer nguyên tử (Swap front <-> back)
+                                    val tmp = frontBmp
+                                    frontBmp = backBmp
+                                    backBmp = tmp
+                                    backCanvas = Canvas(backBmp!!)
                                     frames++
                                     bytesAcc += msg.payloadLen
                                 }
-                                if (fullBmp != null) {
-                                    canvasView.updateFrame(fullBmp!!, sw, sh, srvCx, srvCy, srvCt, srvMb, srvKb)
+                                if (frontBmp != null) {
+                                    canvasView.updateFrame(frontBmp!!, sw, sh, srvCx, srvCy, srvCt, srvMb, srvKb)
                                 }
 
                                 val dt = System.currentTimeMillis() - statT0

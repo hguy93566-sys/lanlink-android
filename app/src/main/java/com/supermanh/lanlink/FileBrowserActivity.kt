@@ -225,7 +225,7 @@ class FileBrowserActivity : AppCompatActivity() {
 
     private fun renderItems(items: List<RemoteItem>) {
         listBox.removeAllViews()
-        for (it in items) {
+        for (item in items) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -235,27 +235,27 @@ class FileBrowserActivity : AppCompatActivity() {
                 lp.bottomMargin = dp(6f)
                 layoutParams = lp
                 setOnClickListener {
-                    val full = joinRemote(curPath, it.name)
-                    if (it.isDir) {
+                    val full = joinRemote(curPath, item.name)
+                    if (item.isDir) {
                         loadDir(full)
                     } else {
-                        confirmDownload(full, it.name, it.size)
+                        confirmDownload(full, item.name, item.size)
                     }
                 }
             }
-            val icon = if (curPath.isEmpty()) "💽" else if (it.isDir) "📁" else "📄"
+            val icon = if (curPath.isEmpty()) "💽" else if (item.isDir) "📁" else "📄"
             val nameTv = TextView(this).apply {
-                text = "$icon  ${it.name}"
+                text = "$icon  ${item.name}"
                 setTextColor(Color.parseColor("#111827"))
                 textSize = 14.5f
-                if (it.isDir) setTypeface(typeface, Typeface.BOLD)
+                if (item.isDir) setTypeface(typeface, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             row.addView(nameTv)
 
             val meta = when {
-                it.free != null -> "Trống ${LanLinkProto.fmtSize(it.free)}"
-                !it.isDir -> LanLinkProto.fmtSize(it.size)
+                item.free != null -> "Trống ${LanLinkProto.fmtSize(item.free)}"
+                !item.isDir -> LanLinkProto.fmtSize(item.size)
                 else -> ""
             }
             if (meta.isNotEmpty()) {

@@ -292,7 +292,7 @@ object LanLinkProto {
                 }
             }
             targets.addAll(broadcastTargets())
-            repeat(2) { round ->
+            for (round in 0 until 2) {
                 val tSend = System.nanoTime()
                 for (dst in targets) {
                     try {

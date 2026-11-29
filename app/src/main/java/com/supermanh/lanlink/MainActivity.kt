@@ -1,0 +1,648 @@
+package com.supermanh.lanlink
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+
+class MainActivity : AppCompatActivity() {
+
+    data class DeviceRow(
+        val host: String,
+        val name: String,
+        val port: Int,
+        val online: Boolean,
+        val pingMs: Int?,
+        val isInternet: Boolean,
+        val mac: String
+    )
+
+    private lateinit var prefs: AppPrefs
+    private lateinit var subHeader: TextView
+    private lateinit var scanStatus: TextView
+    private lateinit var listBox: LinearLayout
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var alive = true
+    private var scanning = false
+    private var discoveredMap = LinkedHashMap<String, LanLinkProto.DiscoveredHost>()
+    private var pendingQuickUploadTarget: DeviceRow? = null
+
+    private val quickFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val target = pendingQuickUploadTarget ?: return@registerForActivityResult
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        uploadUrisToInbox(target, uris)
+    }
+
+    private val autoScanRunnable = object : Runnable {
+        override fun run() {
+            if (!alive) return
+            scanLan(silent = true)
+            mainHandler.postDelayed(this, 8000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = AppPrefs(this)
+        buildUi()
+        renderList()
+        mainHandler.postDelayed(autoScanRunnable, 200L)
+    }
+
+    private fun dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun roundBg(fillColor: Int, radiusDp: Float, strokeColor: Int = 0, strokeDp: Float = 0f): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+            if (strokeDp > 0f) setStroke(dp(strokeDp).coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F4F6FA"))
+        }
+
+        // Thanh đầu xanh gọn gàng (chỉ ở màn danh sách chính, vào điều khiển sẽ ẩn hoàn toàn!)
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1F6FEB"))
+            setPadding(dp(18f), dp(18f), dp(18f), dp(14f))
+        }
+        val title = TextView(this).apply {
+            text = "⇄  LAN Link 2.2 Turbo"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        hdr.addView(title)
+
+        subHeader = TextView(this).apply {
+            val myIp = LanLinkProto.localIpv4()
+            text = "Máy này: ${prefs.myName}" + (if (myIp.isNotEmpty()) "  ·  $myIp" else "")
+            setTextColor(Color.parseColor("#DBE7FF"))
+            textSize = 13f
+            setPadding(0, dp(3f), 0, 0)
+        }
+        hdr.addView(subHeader)
+        root.addView(hdr)
+
+        // Hàng nút thao tác
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14f), dp(12f), dp(14f), dp(6f))
+        }
+        bar.addView(makeBtn("⟳ Quét", primary = false) { scanLan(silent = false) })
+        bar.addView(makeBtn("+ Thêm máy", primary = true) { showAddDialog() })
+        bar.addView(makeBtn("⚙ Cài đặt", primary = false) { showSettingsDialog() })
+        root.addView(bar)
+
+        scanStatus = TextView(this).apply {
+            text = "Đang quét tìm máy tính chung Wi-Fi..."
+            setTextColor(Color.parseColor("#6E7785"))
+            textSize = 12.5f
+            setPadding(dp(16f), dp(2f), dp(16f), dp(8f))
+        }
+        root.addView(scanStatus)
+
+        val scroll = ScrollView(this)
+        listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(2f), dp(12f), dp(20f))
+        }
+        scroll.addView(listBox)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        setContentView(root)
+    }
+
+    private fun makeBtn(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(if (primary) Color.WHITE else Color.parseColor("#1F2937"))
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            background = if (primary) {
+                roundBg(Color.parseColor("#1F6FEB"), 9f)
+            } else {
+                roundBg(Color.WHITE, 9f, Color.parseColor("#D0D7DE"), 1f)
+            }
+            setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.marginEnd = dp(8f)
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun scanLan(silent: Boolean) {
+        if (scanning) return
+        scanning = true
+        if (!silent) scanStatus.text = "⏳ Đang quét mạng LAN..."
+        Thread {
+            val found = LanLinkProto.discoverLan(1100)
+            val myIp = LanLinkProto.localIpv4()
+            mainHandler.post {
+                scanning = false
+                if (!alive) return@post
+                subHeader.text = "Máy này: ${prefs.myName}" + (if (myIp.isNotEmpty()) "  ·  $myIp" else "")
+                discoveredMap.clear()
+                for (d in found) {
+                    discoveredMap[d.ip] = d
+                    prefs.upsertHost(SavedHost(host = d.ip, name = d.name, port = d.port))
+                }
+                scanStatus.text = "Tìm thấy ${found.size} máy trong LAN  ·  Chạm vào máy để điều khiển"
+                renderList()
+            }
+        }.start()
+    }
+
+    private fun buildRows(): List<DeviceRow> {
+        val saved = prefs.getHosts()
+        val allKeys = LinkedHashSet<String>()
+        allKeys.addAll(discoveredMap.keys)
+        allKeys.addAll(saved.keys)
+        val rows = ArrayList<DeviceRow>()
+        for (k in allKeys) {
+            val d = discoveredMap[k]
+            val s = saved[k]
+            val isInet = LanLinkProto.isRelayHost(k) || (!k.startsWith("192.168.") && !k.startsWith("10.") && !k.startsWith("172.") && !k.startsWith("100."))
+            rows.add(
+                DeviceRow(
+                    host = k,
+                    name = d?.name ?: s?.name ?: k,
+                    port = d?.port ?: s?.port ?: LanLinkProto.PORT,
+                    online = d != null,
+                    pingMs = d?.pingMs,
+                    isInternet = isInet,
+                    mac = s?.mac ?: ""
+                )
+            )
+        }
+        return rows.sortedWith(compareByDescending<DeviceRow> { it.online }.thenBy { it.name.lowercase() })
+    }
+
+    private fun renderList() {
+        listBox.removeAllViews()
+        val rows = buildRows()
+        if (rows.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Chưa thấy máy tính nào.\n\n• Hãy mở LAN Link 2.2 trên PC chung Wi-Fi\n• Hoặc bấm '+ Thêm máy' để nhập IP (vd 192.168.1.4) hay ID 9 số."
+                setTextColor(Color.parseColor("#6E7785"))
+                textSize = 14f
+                setPadding(dp(12f), dp(24f), dp(12f), dp(12f))
+            }
+            listBox.addView(empty)
+            return
+        }
+
+        for (row in rows) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundBg(Color.WHITE, 12f, Color.parseColor("#E2E8F0"), 1f)
+                setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.bottomMargin = dp(9f)
+                layoutParams = lp
+                setOnClickListener { openControl(row, viewOnly = false) }
+                setOnLongClickListener {
+                    showDeviceMenu(row)
+                    true
+                }
+            }
+
+            // Chấm tròn xanh / đỏ báo trạng thái máy
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(
+                        when {
+                            row.online -> Color.parseColor("#00C853")
+                            row.isInternet -> Color.parseColor("#0B7A75")
+                            else -> Color.parseColor("#EF5350")
+                        }
+                    )
+                }
+                val lp = LinearLayout.LayoutParams(dp(11f), dp(11f))
+                lp.marginEnd = dp(12f)
+                layoutParams = lp
+            }
+            card.addView(dot)
+
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val nameTv = TextView(this).apply {
+                text = row.name
+                setTextColor(Color.parseColor("#111827"))
+                textSize = 16f
+                setTypeface(typeface, Typeface.BOLD)
+            }
+            infoCol.addView(nameTv)
+
+            val dispHost = if (LanLinkProto.isRelayHost(row.host)) "ID ${LanLinkProto.fmtId(row.host.drop(1))}" else row.host
+            val statusPart = when {
+                row.online && row.pingMs != null -> "Online · ${row.pingMs} ms"
+                row.isInternet -> "Qua Internet"
+                else -> "Chạm để kết nối"
+            }
+            val subTv = TextView(this).apply {
+                text = "$dispHost  ·  $statusPart"
+                setTextColor(if (row.online) Color.parseColor("#15803D") else Color.parseColor("#6B7280"))
+                textSize = 13f
+                setPadding(0, dp(2f), 0, 0)
+            }
+            infoCol.addView(subTv)
+            card.addView(infoCol)
+
+            val moreBtn = TextView(this).apply {
+                text = "⋯"
+                setTextColor(Color.parseColor("#374151"))
+                textSize = 20f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(12f), dp(4f), dp(6f), dp(4f))
+                setOnClickListener { showDeviceMenu(row) }
+            }
+            card.addView(moreBtn)
+
+            listBox.addView(card)
+        }
+    }
+
+    private fun showDeviceMenu(row: DeviceRow) {
+        val disp = if (LanLinkProto.isRelayHost(row.host)) "ID ${LanLinkProto.fmtId(row.host.drop(1))}" else row.host
+        val items = arrayOf(
+            "🖥  Điều khiển màn hình (60 FPS)",
+            "👁  Chỉ xem màn hình",
+            "📁  Duyệt & tải file máy tính",
+            "⚡  Gửi file nhanh vào Hộp thư đến",
+            "💬  Nhắn tin lên màn hình PC",
+            "⏻  Nguồn (Khóa / Ngủ / Tắt máy...)",
+            "🔌  Bật máy từ xa (Wake-on-LAN)",
+            "🔑  Đặt / đổi mật khẩu đã lưu",
+            "🗑  Quên máy này"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("${row.name} ($disp)")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> openControl(row, viewOnly = false)
+                    1 -> openControl(row, viewOnly = true)
+                    2 -> openFiles(row)
+                    3 -> {
+                        pendingQuickUploadTarget = row
+                        quickFilePicker.launch(arrayOf("*/*"))
+                    }
+                    4 -> showSendMessageDialog(row)
+                    5 -> showPowerMenu(row)
+                    6 -> triggerWakeOnLan(row)
+                    7 -> askPasswordAndSave(row) {}
+                    8 -> {
+                        prefs.removeHost(row.host)
+                        discoveredMap.remove(row.host)
+                        renderList()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun withVerifiedConn(row: DeviceRow, onReady: (SavedHost, JSONObject) -> Unit) {
+        val saved = prefs.getHosts()[row.host] ?: SavedHost(host = row.host, name = row.name, port = row.port)
+        if (row.isInternet && saved.password.isEmpty()) {
+            askPasswordAndSave(row) { withVerifiedConn(row, onReady) }
+            return
+        }
+        Thread {
+            try {
+                val c = LanClient(
+                    host = saved.host,
+                    port = saved.port,
+                    password = saved.password,
+                    myName = prefs.myName,
+                    relayAddr = prefs.relayAddr,
+                    relayKey = prefs.relayKey
+                ).connect(6000)
+                val info = c.request("info")
+                c.close()
+                saved.name = info.optString("name", saved.name)
+                val mac = info.optString("mac", "")
+                if (mac.isNotEmpty()) saved.mac = mac
+                prefs.upsertHost(saved)
+                mainHandler.post {
+                    renderList()
+                    onReady(saved, info)
+                }
+            } catch (ae: AuthException) {
+                mainHandler.post {
+                    askPasswordAndSave(row) { withVerifiedConn(row, onReady) }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(this, "Không kết nối được ${row.host}: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun openControl(row: DeviceRow, viewOnly: Boolean) {
+        withVerifiedConn(row) { saved, _ ->
+            startActivity(Intent(this, ScreenActivity::class.java).apply {
+                putExtra("host", saved.host)
+                putExtra("port", saved.port)
+                putExtra("password", saved.password)
+                putExtra("view_only", viewOnly)
+            })
+        }
+    }
+
+    private fun openFiles(row: DeviceRow) {
+        withVerifiedConn(row) { saved, info ->
+            startActivity(Intent(this, FileBrowserActivity::class.java).apply {
+                putExtra("host", saved.host)
+                putExtra("port", saved.port)
+                putExtra("password", saved.password)
+                putExtra("name", saved.name)
+                putExtra("sep", info.optString("sep", "\\"))
+            })
+        }
+    }
+
+    private fun askPasswordAndSave(row: DeviceRow, afterSave: () -> Unit) {
+        val inp = EditText(this).apply {
+            hint = "Nhập mật khẩu hiện trên cửa sổ LAN Link PC"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setText(prefs.getHosts()[row.host]?.password ?: "")
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+            addView(inp)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Mật khẩu của ${row.name}")
+            .setView(box)
+            .setPositiveButton("Lưu") { _, _ ->
+                val saved = prefs.getHosts()[row.host] ?: SavedHost(host = row.host, name = row.name, port = row.port)
+                saved.password = inp.text.toString().trim()
+                prefs.upsertHost(saved)
+                afterSave()
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun showAddDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+        }
+        val addrEd = EditText(this).apply {
+            hint = "IP (vd 192.168.1.4), tên miền hoặc ID 9 số"
+        }
+        val pwEd = EditText(this).apply {
+            hint = "Mật khẩu (trong LAN để trống được)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        val nameEd = EditText(this).apply {
+            hint = "Tên gợi nhớ (tùy chọn)"
+        }
+        box.addView(addrEd)
+        box.addView(pwEd)
+        box.addView(nameEd)
+
+        AlertDialog.Builder(this)
+            .setTitle("+ Thêm máy tính")
+            .setView(box)
+            .setPositiveButton("Kết nối & Lưu") { _, _ ->
+                val raw = addrEd.text.toString().trim()
+                if (raw.isEmpty()) return@setPositiveButton
+                val (h, p) = LanLinkProto.parseAddr(raw, LanLinkProto.PORT)
+                val label = nameEd.text.toString().trim().ifEmpty {
+                    if (LanLinkProto.isRelayHost(h)) "ID ${LanLinkProto.fmtId(h.drop(1))}" else h
+                }
+                val sh = SavedHost(host = h, name = label, port = p, password = pwEd.text.toString().trim())
+                prefs.upsertHost(sh)
+                renderList()
+                openControl(
+                    DeviceRow(h, label, p, false, null, LanLinkProto.isRelayHost(h), ""),
+                    viewOnly = false
+                )
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun showSettingsDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+        }
+        val myNameEd = EditText(this).apply {
+            hint = "Tên điện thoại này"
+            setText(prefs.myName)
+        }
+        val relayEd = EditText(this).apply {
+            hint = "Máy chủ trung gian (vd vps.supermanh.com:50507)"
+            setText(prefs.relayAddr)
+        }
+        val relayKeyEd = EditText(this).apply {
+            hint = "Khóa máy chủ trung gian (nếu có)"
+            setText(prefs.relayKey)
+        }
+        box.addView(TextView(this).apply { text = "Tên điện thoại hiển thị trên PC:" })
+        box.addView(myNameEd)
+        box.addView(TextView(this).apply {
+            text = "Máy chủ trung gian (khi dùng ID 9 số qua Internet):"
+            setPadding(0, dp(10f), 0, 0)
+        })
+        box.addView(relayEd)
+        box.addView(relayKeyEd)
+
+        AlertDialog.Builder(this)
+            .setTitle("⚙ Cài đặt LAN Link")
+            .setView(box)
+            .setPositiveButton("Lưu") { _, _ ->
+                prefs.myName = myNameEd.text.toString().trim().ifEmpty { "Android" }
+                prefs.relayAddr = relayEd.text.toString().trim()
+                prefs.relayKey = relayKeyEd.text.toString().trim()
+                subHeader.text = "Máy này: ${prefs.myName}  ·  ${LanLinkProto.localIpv4()}"
+                Toast.makeText(this, "Đã lưu cài đặt", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun showSendMessageDialog(row: DeviceRow) {
+        val ed = EditText(this).apply { hint = "Nhập nội dung tin nhắn..." }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+            addView(ed)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("💬 Nhắn tin tới ${row.name}")
+            .setView(box)
+            .setPositiveButton("Gửi") { _, _ ->
+                val txt = ed.text.toString().trim()
+                if (txt.isEmpty()) return@setPositiveButton
+                withVerifiedConn(row) { saved, _ ->
+                    Thread {
+                        try {
+                            val c = LanClient(saved.host, saved.port, saved.password, prefs.myName, prefs.relayAddr, prefs.relayKey).connect()
+                            c.request("msg") { put("text", txt) }
+                            c.close()
+                            mainHandler.post { Toast.makeText(this, "✔ Đã gửi tin nhắn", Toast.LENGTH_SHORT).show() }
+                        } catch (e: Exception) {
+                            mainHandler.post { Toast.makeText(this, "Lỗi: ${e.message}", Toast.LENGTH_LONG).show() }
+                        }
+                    }.start()
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun showPowerMenu(row: DeviceRow) {
+        val acts = listOf(
+            "🔒 Khóa màn hình" to "lock",
+            "🌙 Ngủ (Sleep)" to "sleep",
+            "🔄 Khởi động lại (sau 10 giây)" to "restart",
+            "⏻ Tắt máy (sau 10 giây)" to "shutdown",
+            "🚪 Đăng xuất" to "logoff",
+            "↩ Hủy lệnh tắt / khởi động lại" to "cancel"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("⏻ Lệnh nguồn · ${row.name}")
+            .setItems(acts.map { it.first }.toTypedArray()) { _, idx ->
+                val code = acts[idx].second
+                withVerifiedConn(row) { saved, _ ->
+                    Thread {
+                        try {
+                            val c = LanClient(saved.host, saved.port, saved.password, prefs.myName, prefs.relayAddr, prefs.relayKey).connect()
+                            c.request("power") { put("action", code) }
+                            c.close()
+                            mainHandler.post { Toast.makeText(this, "✔ Đã gửi lệnh: ${acts[idx].first}", Toast.LENGTH_SHORT).show() }
+                        } catch (e: Exception) {
+                            mainHandler.post { Toast.makeText(this, "Lỗi: ${e.message}", Toast.LENGTH_LONG).show() }
+                        }
+                    }.start()
+                }
+            }
+            .show()
+    }
+
+    private fun triggerWakeOnLan(row: DeviceRow) {
+        val saved = prefs.getHosts()[row.host]
+        val mac = saved?.mac ?: ""
+        if (mac.isEmpty()) {
+            Toast.makeText(this, "Chưa có địa chỉ MAC của máy này (kết nối vào máy 1 lần lúc đang bật để tự nhớ MAC)", Toast.LENGTH_LONG).show()
+            return
+        }
+        Thread {
+            try {
+                LanLinkProto.wakeOnLan(mac)
+                mainHandler.post { Toast.makeText(this, "⚡ Đã gửi gói Wake-on-LAN tới $mac", Toast.LENGTH_SHORT).show() }
+            } catch (e: Exception) {
+                mainHandler.post { Toast.makeText(this, "Lỗi WoL: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun queryUriMeta(uri: Uri): Pair<String, Long> {
+        var name = "file_${System.currentTimeMillis()}"
+        var size = 0L
+        contentResolver.query(uri, null, null, null, null)?.use { cur ->
+            if (cur.moveToFirst()) {
+                val ni = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val si = cur.getColumnIndex(OpenableColumns.SIZE)
+                if (ni >= 0 && !cur.isNull(ni)) name = cur.getString(ni)
+                if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si)
+            }
+        }
+        return Pair(name, size)
+    }
+
+    private fun uploadUrisToInbox(row: DeviceRow, uris: List<Uri>) {
+        withVerifiedConn(row) { saved, info ->
+            val sep = info.optString("sep", "\\")
+            val progressTv = TextView(this).apply {
+                text = "Đang chuẩn bị gửi ${uris.size} file..."
+                setPadding(dp(20f), dp(18f), dp(20f), dp(18f))
+            }
+            val dlg = AlertDialog.Builder(this)
+                .setTitle("⚡ Đang gửi tới ${saved.name}")
+                .setView(progressTv)
+                .setCancelable(false)
+                .create()
+            dlg.show()
+
+            Thread {
+                var totalBytes = 0L
+                val t0 = System.currentTimeMillis()
+                try {
+                    val c = LanClient(saved.host, saved.port, saved.password, prefs.myName, prefs.relayAddr, prefs.relayKey).connect()
+                    val inbox = c.request("inbox").getString("path")
+                    for ((i, u) in uris.withIndex()) {
+                        val (fname, fsize) = queryUriMeta(u)
+                        val rpath = if (inbox.endsWith(sep)) inbox + fname else inbox + sep + fname
+                        contentResolver.openInputStream(u)?.use { ins ->
+                            c.uploadStream(ins, fsize, System.currentTimeMillis() / 1000.0, rpath) { done, tot ->
+                                val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                                val sp = (totalBytes + done) * 1000L / dt
+                                mainHandler.post {
+                                    progressTv.text = "File ${i + 1}/${uris.size}: $fname\n${LanLinkProto.fmtSize(done)} / ${LanLinkProto.fmtSize(tot)}  ·  ↑ ${LanLinkProto.fmtSize(sp)}/s"
+                                }
+                            }
+                        }
+                        totalBytes += fsize
+                    }
+                    c.request("notify_done") {
+                        put("msg", "đã gửi ${uris.size} file (${LanLinkProto.fmtSize(totalBytes)})")
+                        put("quick", true)
+                    }
+                    c.close()
+                    mainHandler.post {
+                        dlg.dismiss()
+                        Toast.makeText(this, "✔ Đã gửi ${uris.size} file vào Hộp thư đến của ${saved.name}", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        dlg.dismiss()
+                        Toast.makeText(this, "Lỗi gửi file: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }
+    }
+
+    override fun onDestroy() {
+        alive = false
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+}

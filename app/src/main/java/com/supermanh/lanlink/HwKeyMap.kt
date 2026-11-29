@@ -47,7 +47,6 @@ object HwKeyMap {
         map.put(KeyEvent.KEYCODE_INSERT, 0x2D)
         map.put(KeyEvent.KEYCODE_HOME, 0x24)
         map.put(KeyEvent.KEYCODE_MOVE_HOME, 0x24)
-        map.put(KeyEvent.KEYCODE_END, 0x23)
         map.put(KeyEvent.KEYCODE_MOVE_END, 0x23)
         map.put(KeyEvent.KEYCODE_PAGE_UP, 0x21)
         map.put(KeyEvent.KEYCODE_PAGE_DOWN, 0x22)

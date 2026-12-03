@@ -47,12 +47,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var permBox: LinearLayout
     private lateinit var scanStatus: TextView
     private lateinit var listBox: LinearLayout
+    private lateinit var dualBtn: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var alive = true
     private var scanning = false
     private var discoveredMap = LinkedHashMap<String, LanLinkProto.DiscoveredHost>()
     private var pendingQuickUploadTarget: DeviceRow? = null
+    private var dualSelectMode = false
+    private var dualFirstHost: String? = null
 
     private val quickFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val target = pendingQuickUploadTarget ?: return@registerForActivityResult
@@ -130,16 +133,25 @@ class MainActivity : AppCompatActivity() {
         hdr.addView(subHeader)
         root.addView(hdr)
 
-        // Hàng nút thao tác
+        // Hàng nút thao tác (cuộn ngang mượt trên màn nhỏ, trải rộng đẹp trên màn 12.7")
+        val barScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(dp(14f), dp(12f), dp(14f), dp(6f))
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14f), dp(12f), dp(14f), dp(6f))
         }
         bar.addView(makeBtn("⟳ Quét", primary = false) { scanLan(silent = false) })
         bar.addView(makeBtn("+ Thêm máy", primary = true) { showAddDialog() })
+        dualBtn = makeBtn("◫ Chia đôi 2 máy", primary = false) { onDualButtonClicked() }.apply {
+            background = roundBg(Color.parseColor("#E0F2FE"), 9f, Color.parseColor("#38BDF8"), 1f)
+            setTextColor(Color.parseColor("#0369A1"))
+        }
+        bar.addView(dualBtn)
         bar.addView(makeBtn("⚙ Cài đặt", primary = false) { showSettingsDialog() })
-        root.addView(bar)
+        barScroll.addView(bar)
+        root.addView(barScroll)
 
         // Khung quyền kết nối ngược từ PC -> Máy tính bảng (dùng Chuột/Phím PC thao tác trên MTB + nhấn APK trên PC cài thẳng vào MTB)
         permBox = LinearLayout(this).apply {
@@ -327,6 +339,40 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun onDualButtonClicked() {
+        val rows = buildRows()
+        if (rows.size < 2) {
+            Toast.makeText(
+                this,
+                "Cần ít nhất 2 máy trong danh sách để Chia đôi màn hình (bấm '+ Thêm máy' hoặc mở LAN Link trên máy thứ 2)!",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        // Nếu danh sách có đúng 2 máy -> vào thẳng Chia đôi cả 2 máy ngay lập tức 0ms!
+        if (rows.size == 2 && !dualSelectMode) {
+            openDualControl(rows[0], rows[1])
+            return
+        }
+        dualSelectMode = !dualSelectMode
+        dualFirstHost = null
+        updateDualBtnStyle()
+        renderList()
+    }
+
+    private fun updateDualBtnStyle() {
+        if (!::dualBtn.isInitialized) return
+        if (dualSelectMode) {
+            dualBtn.text = "✕ Hủy chọn đôi"
+            dualBtn.background = roundBg(Color.parseColor("#0284C7"), 9f)
+            dualBtn.setTextColor(Color.WHITE)
+        } else {
+            dualBtn.text = "◫ Chia đôi 2 máy"
+            dualBtn.background = roundBg(Color.parseColor("#E0F2FE"), 9f, Color.parseColor("#38BDF8"), 1f)
+            dualBtn.setTextColor(Color.parseColor("#0369A1"))
+        }
+    }
+
     private fun renderList() {
         listBox.removeAllViews()
         val rows = buildRows()
@@ -341,16 +387,102 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val rowByHost = rows.associateBy { it.host }
+
+        // Hiển thị thanh mở nhanh cặp 2 máy vừa dùng (1 chạm vào thẳng màn hình chia đôi 12.7")
+        val lastPair = prefs.getLastDualPair()
+        if (lastPair != null) {
+            val r1 = rowByHost[lastPair.first]
+            val r2 = rowByHost[lastPair.second]
+            if (r1 != null && r2 != null) {
+                val pairBanner = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundBg(Color.parseColor("#EFF6FF"), 11f, Color.parseColor("#93C5FD"), 1f)
+                    setPadding(dp(13f), dp(10f), dp(13f), dp(10f))
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    lp.bottomMargin = dp(9f)
+                    layoutParams = lp
+                    setOnClickListener { openDualControl(r1, r2) }
+                }
+                val pairInfo = TextView(this).apply {
+                    text = "◫  Mở nhanh Chia đôi 12.7\":  ${r1.name}  |  ${r2.name}"
+                    setTextColor(Color.parseColor("#1E3A8A"))
+                    textSize = 13.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val goTag = TextView(this).apply {
+                    text = "Vào ngay ➔"
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    background = roundBg(Color.parseColor("#1F6FEB"), 7f)
+                    setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                }
+                pairBanner.addView(pairInfo)
+                pairBanner.addView(goTag)
+                listBox.addView(pairBanner)
+            }
+        }
+
+        if (dualSelectMode) {
+            val firstRow = dualFirstHost?.let { rowByHost[it] }
+            val stepHint = TextView(this).apply {
+                text = if (firstRow == null) {
+                    "👆 Bước 1/2: Chạm chọn Máy số [1] bên dưới..."
+                } else {
+                    "👆 Bước 2/2: Đã chọn [1] ${firstRow.name}  ➔  Chạm chọn tiếp Máy số [2]!"
+                }
+                setTextColor(Color.parseColor("#0369A1"))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                background = roundBg(Color.parseColor("#E0F2FE"), 10f, Color.parseColor("#38BDF8"), 1f)
+                setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.bottomMargin = dp(9f)
+                layoutParams = lp
+            }
+            listBox.addView(stepHint)
+        }
+
         for (row in rows) {
+            val isPickedFirst = dualSelectMode && (row.host == dualFirstHost)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundBg(Color.WHITE, 12f, Color.parseColor("#E2E8F0"), 1f)
+                background = if (isPickedFirst) {
+                    roundBg(Color.parseColor("#E0F2FE"), 12f, Color.parseColor("#0284C7"), 2f)
+                } else {
+                    roundBg(Color.WHITE, 12f, Color.parseColor("#E2E8F0"), 1f)
+                }
                 setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
                 val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 lp.bottomMargin = dp(9f)
                 layoutParams = lp
-                setOnClickListener { openControl(row, viewOnly = false) }
+                setOnClickListener {
+                    if (dualSelectMode) {
+                        val fHost = dualFirstHost
+                        if (fHost == null) {
+                            dualFirstHost = row.host
+                            renderList()
+                        } else if (fHost == row.host) {
+                            dualFirstHost = null
+                            renderList()
+                        } else {
+                            val first = rowByHost[fHost]
+                            dualSelectMode = false
+                            dualFirstHost = null
+                            updateDualBtnStyle()
+                            renderList()
+                            if (first != null) {
+                                openDualControl(first, row)
+                            }
+                        }
+                    } else {
+                        openControl(row, viewOnly = false)
+                    }
+                }
                 setOnLongClickListener {
                     showDeviceMenu(row)
                     true
@@ -380,8 +512,8 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val nameTv = TextView(this).apply {
-                text = row.name
-                setTextColor(Color.parseColor("#111827"))
+                text = (if (isPickedFirst) "[Máy 1]  " else "") + row.name
+                setTextColor(if (isPickedFirst) Color.parseColor("#0369A1") else Color.parseColor("#111827"))
                 textSize = 16f
                 setTypeface(typeface, Typeface.BOLD)
             }
@@ -402,12 +534,29 @@ class MainActivity : AppCompatActivity() {
             infoCol.addView(subTv)
             card.addView(infoCol)
 
+            // Nút ghép đôi nhanh ngay trên từng thẻ máy khi có từ 2 máy trở lên
+            if (!dualSelectMode && rows.size >= 2) {
+                val splitQuickBtn = TextView(this).apply {
+                    text = "◫"
+                    setTextColor(Color.parseColor("#0369A1"))
+                    textSize = 15f
+                    setTypeface(typeface, Typeface.BOLD)
+                    background = roundBg(Color.parseColor("#E0F2FE"), 8f, Color.parseColor("#BAE6FD"), 1f)
+                    setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    lp.marginEnd = dp(4f)
+                    layoutParams = lp
+                    setOnClickListener { quickSplitFromRow(row, rows) }
+                }
+                card.addView(splitQuickBtn)
+            }
+
             val moreBtn = TextView(this).apply {
                 text = "⋯"
                 setTextColor(Color.parseColor("#374151"))
                 textSize = 20f
                 setTypeface(typeface, Typeface.BOLD)
-                setPadding(dp(12f), dp(4f), dp(6f), dp(4f))
+                setPadding(dp(10f), dp(4f), dp(6f), dp(4f))
                 setOnClickListener { showDeviceMenu(row) }
             }
             card.addView(moreBtn)
@@ -416,10 +565,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun quickSplitFromRow(first: DeviceRow, allRows: List<DeviceRow>) {
+        val others = allRows.filter { it.host != first.host }
+        if (others.isEmpty()) {
+            Toast.makeText(this, "Chưa có máy thứ 2 để chia đôi màn hình!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (others.size == 1) {
+            openDualControl(first, others[0])
+            return
+        }
+        val labels = others.map { r ->
+            val disp = if (LanLinkProto.isRelayHost(r.host)) "ID ${LanLinkProto.fmtId(r.host.drop(1))}" else r.host
+            "🖥  ${r.name}  ($disp)" + (if (r.online) "  · Online" else "")
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("◫ Ghép '${first.name}' cùng máy thứ 2:")
+            .setItems(labels) { _, idx ->
+                openDualControl(first, others[idx])
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
     private fun showDeviceMenu(row: DeviceRow) {
         val disp = if (LanLinkProto.isRelayHost(row.host)) "ID ${LanLinkProto.fmtId(row.host.drop(1))}" else row.host
         val items = arrayOf(
             "🖥  Điều khiển màn hình (60 FPS)",
+            "◫  Chia đôi màn 12.7\" cùng máy khác...",
             "👁  Chỉ xem màn hình",
             "📁  Duyệt & tải file máy tính",
             "⚡  Gửi file nhanh vào Hộp thư đến",
@@ -434,17 +607,18 @@ class MainActivity : AppCompatActivity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> openControl(row, viewOnly = false)
-                    1 -> openControl(row, viewOnly = true)
-                    2 -> openFiles(row)
-                    3 -> {
+                    1 -> quickSplitFromRow(row, buildRows())
+                    2 -> openControl(row, viewOnly = true)
+                    3 -> openFiles(row)
+                    4 -> {
                         pendingQuickUploadTarget = row
                         quickFilePicker.launch(arrayOf("*/*"))
                     }
-                    4 -> showSendMessageDialog(row)
-                    5 -> showPowerMenu(row)
-                    6 -> triggerWakeOnLan(row)
-                    7 -> askPasswordAndSave(row) {}
-                    8 -> {
+                    5 -> showSendMessageDialog(row)
+                    6 -> showPowerMenu(row)
+                    7 -> triggerWakeOnLan(row)
+                    8 -> askPasswordAndSave(row) {}
+                    9 -> {
                         prefs.removeHost(row.host)
                         discoveredMap.remove(row.host)
                         renderList()
@@ -496,7 +670,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openControl(row: DeviceRow, viewOnly: Boolean) {
         val saved = prefs.getHosts()[row.host] ?: SavedHost(host = row.host, name = row.name, port = row.port)
-        // Vào thẳng 0ms cho máy trong LAN hoặc máy đã nhớ mật khẩu (bỏ qua bước tạo kết nối nháp lặp 2 lần!)
+        // Vào thẳng 0ms (không tạo kết nối phụ tranh chấp băng thông; MAC & tên máy được trả thẳng trong gói bắt tay màn hình!)
         if (!row.isInternet || saved.password.isNotEmpty()) {
             saved.lastUsed = System.currentTimeMillis()
             prefs.upsertHost(saved)
@@ -504,25 +678,9 @@ class MainActivity : AppCompatActivity() {
                 putExtra("host", saved.host)
                 putExtra("port", saved.port)
                 putExtra("password", saved.password)
+                putExtra("name", row.name)
                 putExtra("view_only", viewOnly)
             })
-            // Tự học ngầm địa chỉ MAC & tên máy ở luồng nền không chặn mở màn hình
-            if (saved.mac.isEmpty()) {
-                Thread {
-                    try {
-                        val c = LanClient(saved.host, saved.port, saved.password, prefs.myName, prefs.relayAddr, prefs.relayKey).connect(2500)
-                        val info = c.request("info")
-                        c.close()
-                        val mac = info.optString("mac", "")
-                        if (mac.isNotEmpty()) {
-                            saved.mac = mac
-                            saved.name = info.optString("name", saved.name)
-                            saved.sep = info.optString("sep", saved.sep)
-                            prefs.upsertHost(saved)
-                        }
-                    } catch (_: Exception) {}
-                }.start()
-            }
             return
         }
         withVerifiedConn(row) { s, _ ->
@@ -530,9 +688,41 @@ class MainActivity : AppCompatActivity() {
                 putExtra("host", s.host)
                 putExtra("port", s.port)
                 putExtra("password", s.password)
+                putExtra("name", s.name)
                 putExtra("view_only", viewOnly)
             })
         }
+    }
+
+    private fun openDualControl(row1: DeviceRow, row2: DeviceRow) {
+        val s1 = prefs.getHosts()[row1.host] ?: SavedHost(host = row1.host, name = row1.name, port = row1.port)
+        val s2 = prefs.getHosts()[row2.host] ?: SavedHost(host = row2.host, name = row2.name, port = row2.port)
+        if (row1.isInternet && s1.password.isEmpty()) {
+            askPasswordAndSave(row1) { openDualControl(row1, row2) }
+            return
+        }
+        if (row2.isInternet && s2.password.isEmpty()) {
+            askPasswordAndSave(row2) { openDualControl(row1, row2) }
+            return
+        }
+        val now = System.currentTimeMillis()
+        s1.lastUsed = now
+        s2.lastUsed = now - 1
+        prefs.upsertHost(s1)
+        prefs.upsertHost(s2)
+        prefs.setLastDualPair(s1.host, s2.host)
+        startActivity(Intent(this, ScreenActivity::class.java).apply {
+            putExtra("host", s1.host)
+            putExtra("port", s1.port)
+            putExtra("password", s1.password)
+            putExtra("name", row1.name)
+            putExtra("view_only", false)
+            putExtra("host2", s2.host)
+            putExtra("port2", s2.port)
+            putExtra("password2", s2.password)
+            putExtra("name2", row2.name)
+            putExtra("view_only2", false)
+        })
     }
 
     private fun openFiles(row: DeviceRow) {

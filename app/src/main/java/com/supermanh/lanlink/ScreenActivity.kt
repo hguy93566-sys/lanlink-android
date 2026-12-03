@@ -3,17 +3,15 @@ package com.supermanh.lanlink
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
+import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
@@ -24,6 +22,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -40,90 +39,90 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.Callable
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * Màn hình điều khiển 1 máy hoặc Chia đôi 2 máy song song (60–144Hz) tối ưu cho máy tính bảng 12.7":
+ *  - Chạy đồng thời 2 luồng máy tính độc lập (Trái | Phải hoặc Trên / Dưới), kéo thanh chia tỉ lệ 25%..75%, nhấp đúp về 50:50
+ *  - Chuột rời 1000Hz đi xuyên qua vạch chia sang máy bên cạnh như 2 màn hình thật (hoặc bấm Ctrl+Alt+Tab chuyển nhanh KVM)
+ *  - Chạm trực tiếp lên bên nào là điều khiển & chuyển bàn phím/cuộn sang bên đó ngay 0ms.
+ */
 class ScreenActivity : AppCompatActivity() {
-
-    data class QualityPreset(val label: String, val q: Int, val scale: Int, val fps: Int)
-
-    companion object {
-        val PRESETS = listOf(
-            QualityPreset("⚡ Siêu nét 1Gbps (95 · 100% · 60fps)", 95, 100, 60),
-            QualityPreset("✨ Nét mượt (88 · 100% · 60fps)", 88, 100, 60),
-            QualityPreset("⚖ Cân bằng (68 · 75% · 30fps)", 68, 75, 30),
-            QualityPreset("📶 Tiết kiệm 4G (42 · 50% · 15fps)", 42, 50, 15)
-        )
-        private const val NO_MOVE = Long.MIN_VALUE
-    }
 
     private lateinit var prefs: AppPrefs
     private lateinit var rootLayout: FrameLayout
-    private lateinit var canvasView: RemoteCanvasView
+    private lateinit var stageLayout: FrameLayout
+    private lateinit var dividerTouchView: View
+    private lateinit var dividerLineView: View
+    private lateinit var dividerHandleView: View
     private lateinit var imeEdit: ImeCatcherEditText
     private lateinit var statusDot: View
     private lateinit var dotBg: GradientDrawable
     private lateinit var controlOverlay: LinearLayout
+    private lateinit var dualToolbarRow: HorizontalScrollView
+    private lateinit var dualRowInner: LinearLayout
     private var scrollPad: LinearLayout? = null
+
     private lateinit var modeBtn: TextView
     private lateinit var lockChip: TextView
     private lateinit var scrollChip: TextView
+    private lateinit var addDualBtn: TextView
     private lateinit var statsTxt: TextView
 
-    private var host = ""
-    private var port = LanLinkProto.PORT
-    private var password = ""
-    private var viewOnly = false
+    // Các nút trên thanh điều khiển Chia đôi 2 máy
+    private lateinit var focus1Chip: TextView
+    private lateinit var focus2Chip: TextView
+    private lateinit var splitOrientChip: TextView
+    private lateinit var maxSplitChip: TextView
 
-    private val alive = AtomicBoolean(true)
-    private val connected = AtomicBoolean(false)
-    private var client: LanClient? = null
+    private val panes = ArrayList<RemoteSessionPane>(2)
+    private var activeIdx: Int = 0
+    private var swappedOrder: Boolean = false
+    private var maximizedIdx: Int = -1 // -1 = hiện cả 2 máy, 0 hoặc 1 = tạm phóng to 1 máy giữ nền máy kia
+
     private var manualKeyboardPinned = false
     private var softKeyboardVisible = false
     private var hwKeyboardSeen = false
     private var tempPointerUnlocked = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val decodeThreads = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
-    private val decodePool = Executors.newFixedThreadPool(decodeThreads)
-
-    // Đường truyền ngoại vi siêu tốc Zero-GC (1000Hz chuột vật lý + con lăn + bàn phím rời)
-    private val pendingMovePacked = AtomicLong(NO_MOVE)
-    private val pendingWheelV = AtomicInteger(0)
-    private val pendingWheelH = AtomicInteger(0)
-    private val rawQueue = ConcurrentLinkedQueue<String>()
-    private val cmdQueue = LinkedBlockingQueue<JSONObject>(512)
-    private val sendWake = Object()
-
-    // Phím giữ tổ hợp trên thanh phím ảo & các phím vật lý đang nhấn giữ
     private val latchedMods = LinkedHashMap<Int, TextView>()
-    private val activeModVks = LinkedHashSet<Int>()
-    private val hwPressedVks = LinkedHashSet<Int>()
+
+    private val activePane: RemoteSessionPane?
+        get() = panes.getOrNull(activeIdx) ?: panes.firstOrNull()
+
+    private val isDualMode: Boolean
+        get() = panes.size >= 2
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        unlockHighRefreshRateDisplay()
         prefs = AppPrefs(this)
         LanServer.ensureStarted(this)
 
-        host = intent.getStringExtra("host") ?: ""
-        port = intent.getIntExtra("port", LanLinkProto.PORT)
-        password = intent.getStringExtra("password") ?: ""
-        viewOnly = intent.getBooleanExtra("view_only", false)
-        if (host.isEmpty()) {
+        val host1 = intent.getStringExtra("host") ?: ""
+        val port1 = intent.getIntExtra("port", LanLinkProto.PORT)
+        val pw1 = intent.getStringExtra("password") ?: ""
+        val viewOnly1 = intent.getBooleanExtra("view_only", false)
+        val name1 = intent.getStringExtra("name")?.takeIf { it.isNotBlank() }
+            ?: prefs.getHosts()[host1]?.name
+            ?: host1
+
+        if (host1.isEmpty()) {
             finish()
             return
         }
 
-        // Chặn thao tác Back của máy tính bảng Android (chuột phải / vuốt cạnh / phím Esc) không làm văng phiên điều khiển
+        val host2 = intent.getStringExtra("host2") ?: ""
+        val port2 = intent.getIntExtra("port2", LanLinkProto.PORT)
+        val pw2 = intent.getStringExtra("password2") ?: ""
+        val viewOnly2 = intent.getBooleanExtra("view_only2", false)
+        val name2 = intent.getStringExtra("name2")?.takeIf { it.isNotBlank() }
+            ?: prefs.getHosts()[host2]?.name
+            ?: host2
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (controlOverlay.visibility == View.VISIBLE) {
@@ -134,9 +133,10 @@ class ScreenActivity : AppCompatActivity() {
                     showSoftKeyboard(false)
                     return
                 }
-                if (prefs.isolatePeripherals && !viewOnly) {
-                    enqueueRaw("{\"t\":\"kd\",\"vk\":27}")
-                    enqueueRaw("{\"t\":\"ku\",\"vk\":27}")
+                val ap = activePane
+                if (prefs.isolatePeripherals && ap != null && !ap.viewOnly) {
+                    ap.enqueueRaw("{\"t\":\"kd\",\"vk\":27}")
+                    ap.enqueueRaw("{\"t\":\"ku\",\"vk\":27}")
                     return
                 }
                 finish()
@@ -145,15 +145,44 @@ class ScreenActivity : AppCompatActivity() {
 
         buildUi()
         enterImmersive()
-        startSenderThread()
-        startStreamThread()
+
+        // Khởi chạy Máy 1 (và Máy 2 song song nếu vào chế độ Chia đôi ngay từ đầu)
+        val p1 = createAndAttachPane(0, host1, port1, pw1, name1, viewOnly1)
+        panes.add(p1)
+        if (host2.isNotBlank() && host2 != host1) {
+            val p2 = createAndAttachPane(1, host2, port2, pw2, name2, viewOnly2)
+            panes.add(p2)
+            prefs.setLastDualPair(host1, host2)
+        }
+
+        refreshSplitLayout()
+        setActivePane(0, requestPointerLock = true)
+        for (p in panes) p.start()
+    }
+
+    /**
+     * Bật tần số quét cao nhất của màn hình máy tính bảng (120Hz / 144Hz trên Lenovo Xiaoxin Pad Pro 12.7).
+     */
+    private fun unlockHighRefreshRateDisplay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                @Suppress("DEPRECATION")
+                val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+                val modes = disp?.supportedModes ?: return
+                val cur = disp.mode ?: return
+                val best = modes
+                    .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                if (best != null && best.modeId != cur.modeId) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = best.modeId
+                    window.attributes = lp
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
-
-    private fun packMove(x: Int, y: Int): Long = (x.toLong() shl 32) or (y.toLong() and 0xFFFFFFFFL)
-    private fun unpackX(packed: Long): Int = (packed shr 32).toInt()
-    private fun unpackY(packed: Long): Int = packed.toInt()
 
     private fun roundBg(fillColor: Int, radiusDp: Float, strokeColor: Int = 0, strokeDp: Float = 0f): GradientDrawable {
         return GradientDrawable().apply {
@@ -164,9 +193,76 @@ class ScreenActivity : AppCompatActivity() {
         }
     }
 
+    private fun createAndAttachPane(
+        slot: Int,
+        host: String,
+        port: Int,
+        password: String,
+        name: String,
+        viewOnly: Boolean
+    ): RemoteSessionPane {
+        return RemoteSessionPane(
+            context = this,
+            slotIndex = slot,
+            host = host,
+            port = port,
+            password = password,
+            displayName = name,
+            viewOnly = viewOnly,
+            prefs = prefs
+        ).apply {
+            onFocusRequested = { pane ->
+                val idx = panes.indexOf(pane)
+                if (idx >= 0 && idx != activeIdx) {
+                    setActivePane(idx, requestPointerLock = prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE)
+                }
+            }
+            onBadgeTapped = {
+                setOverlayVisible(controlOverlay.visibility != View.VISIBLE)
+            }
+            onEdgeCrossToOther = { fromPane, normPos ->
+                handleMouseEdgeCross(fromPane, normPos)
+            }
+            onRemoteImeRequest = { pane, wantShow ->
+                if (pane == activePane && prefs.autoIme && !pane.viewOnly) {
+                    if (wantShow && !hasPhysicalKeyboardAttached()) {
+                        manualKeyboardPinned = false
+                        showSoftKeyboard(true)
+                    } else if (!wantShow && !manualKeyboardPinned && softKeyboardVisible) {
+                        showSoftKeyboard(false)
+                    }
+                }
+            }
+            onConnectionChanged = { _, _ ->
+                updateGlobalDotColor()
+                refreshDualToolbarLabels()
+            }
+            onStatsUpdated = { _, _ ->
+                updateOverlayStatsText()
+            }
+            onAuthFailed = { pane, msg ->
+                Toast.makeText(this@ScreenActivity, "${pane.displayName}: $msg", Toast.LENGTH_LONG).show()
+                if (isDualMode) {
+                    closePane(pane)
+                } else {
+                    finish()
+                }
+            }
+            onFatalError = { pane, err ->
+                Toast.makeText(this@ScreenActivity, "${pane.displayName}: $err", Toast.LENGTH_LONG).show()
+                if (isDualMode) {
+                    closePane(pane)
+                } else {
+                    finish()
+                }
+            }
+            stageLayout.addView(containerView, 0)
+        }
+    }
+
     private fun buildUi() {
         rootLayout = FrameLayout(this).apply {
-            setBackgroundColor(Color.rgb(10, 10, 12))
+            setBackgroundColor(Color.rgb(10, 12, 16))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
                     val w = r - l
@@ -182,87 +278,63 @@ class ScreenActivity : AppCompatActivity() {
             }
         }
 
-        // 1. Ô bắt bàn phím ảo tiếng Việt ẩn (1x1px trong suốt để Android IME gắn vào không che màn hình)
+        // 1. Ô bắt bàn phím ảo tiếng Việt ẩn
         imeEdit = ImeCatcherEditText(this).apply {
             alpha = 0.01f
             setBackgroundColor(Color.TRANSPARENT)
             setTextColor(Color.TRANSPARENT)
             isCursorVisible = false
             onSendText = { txt ->
-                releaseLatchedModsIfNeeded()
-                enqueueCmd(JSONObject().put("t", "tx").put("s", txt))
+                val ap = activePane
+                if (ap != null && !ap.viewOnly) {
+                    ap.releaseLatchedMods { syncModifierChipsUi() }
+                    ap.enqueueCmd(JSONObject().put("t", "tx").put("s", txt))
+                }
             }
             onSendVk = { vk ->
-                sendKeyTapWithMods(vk)
+                val ap = activePane
+                if (ap != null && !ap.viewOnly) {
+                    ap.sendKeyTapWithMods(vk) { syncModifierChipsUi() }
+                }
             }
         }
         rootLayout.addView(imeEdit, FrameLayout.LayoutParams(dp(2f), dp(2f), Gravity.TOP or Gravity.START))
 
-        // 2. Màn hình điều khiển chính (toàn màn hình + Pointer Capture 1000Hz cô lập chuột rời)
-        canvasView = RemoteCanvasView(this).apply {
-            isTouchpad = prefs.isTouchpad
-            mouseSpeed = prefs.mouseSpeed
-            hwMouseSpeed = prefs.hwMouseSpeed
-            hwMouseAccel = prefs.hwMouseAccel
-            scrollSpeed = prefs.scrollSpeed
-            isolatePeripherals = prefs.isolatePeripherals && !tempPointerUnlocked
-            this.viewOnly = this@ScreenActivity.viewOnly
-
-            onMouseMove = { x, y ->
-                pendingMovePacked.set(packMove(x, y))
-                synchronized(sendWake) { sendWake.notify() }
+        // 2. Sân khấu hiển thị 1 máy hoặc Chia đôi 2 máy (có thanh kéo chia tỉ lệ mượt cho màn 12.7")
+        stageLayout = object : FrameLayout(this) {
+            override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+                layoutPanesAndDivider(right - left, bottom - top)
             }
-            onMouseBtn = { b, down, x, y, fromHwMouse ->
-                val mv = pendingMovePacked.getAndSet(NO_MOVE)
-                if (mv != NO_MOVE) {
-                    enqueueRaw("{\"t\":\"mm\",\"x\":${unpackX(mv)},\"y\":${unpackY(mv)}}")
-                }
-                val sb = StringBuilder(64)
-                sb.append("{\"t\":\"").append(if (down) "md" else "mu").append("\",\"b\":\"").append(b).append('"')
-                if (x != null && y != null) {
-                    sb.append(",\"x\":").append(x).append(",\"y\":").append(y)
-                }
-                if (fromHwMouse) {
-                    sb.append(",\"hw\":1")
-                }
-                sb.append('}')
-                enqueueRaw(sb.toString())
-            }
-            onWheel = { delta, horiz ->
-                if (horiz) {
-                    pendingWheelH.addAndGet(delta)
-                } else {
-                    pendingWheelV.addAndGet(delta)
-                }
-                synchronized(sendWake) { sendWake.notify() }
-            }
+        }.apply {
+            setBackgroundColor(Color.rgb(8, 10, 14))
         }
-        rootLayout.addView(canvasView, FrameLayout.LayoutParams(
+        buildSplitterHandle()
+        stageLayout.addView(dividerTouchView)
+        rootLayout.addView(stageLayout, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // 3. Cụm NÚT CUỘN NỔI chuyên dụng trên App (▲ cuộn lên · dải vuốt con lăn + bấm chuột giữa · ▼ cuộn xuống)
-        if (!viewOnly) {
-            val sp = buildFloatingScrollPad(rootLayout)
-            scrollPad = sp
-            sp.visibility = if (prefs.showScrollPad) View.VISIBLE else View.GONE
-            val spLp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL or Gravity.END
-            ).apply {
-                setMargins(dp(8f), dp(48f), dp(10f), dp(24f))
-            }
-            rootLayout.addView(sp, spLp)
+        // 3. Cụm NÚT CUỘN NỔI chuyên dụng (tự gửi vào máy đang Active)
+        val sp = buildFloatingScrollPad(rootLayout)
+        scrollPad = sp
+        sp.visibility = if (prefs.showScrollPad) View.VISIBLE else View.GONE
+        val spLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_VERTICAL or Gravity.END
+        ).apply {
+            setMargins(dp(8f), dp(48f), dp(10f), dp(24f))
         }
+        rootLayout.addView(sp, spLp)
 
-        // 4. Khung phím cảm ứng & công cụ nổi bán trong suốt (mặc định ẩn gọn, chạm chấm tròn để bật/tắt)
+        // 4. Khung công cụ nổi bán trong suốt
         controlOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.argb(206, 16, 18, 24), 14f, Color.argb(75, 255, 255, 255), 1f)
+            background = roundBg(Color.argb(214, 15, 18, 26), 14f, Color.argb(80, 255, 255, 255), 1f)
             setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
             visibility = View.GONE
+            elevation = dp(10f).toFloat()
         }
 
         val topRow = LinearLayout(this).apply {
@@ -277,9 +349,9 @@ class ScreenActivity : AppCompatActivity() {
         })
 
         modeBtn = makeActionChip(if (prefs.isTouchpad) "🖱 Touchpad" else "👆 Chạm") {
-            val next = !canvasView.isTouchpad
-            canvasView.isTouchpad = next
+            val next = !prefs.isTouchpad
             prefs.isTouchpad = next
+            syncAllPanesPrefs()
             modeBtn.text = if (next) "🖱 Touchpad" else "👆 Chạm"
             Toast.makeText(
                 this,
@@ -297,23 +369,28 @@ class ScreenActivity : AppCompatActivity() {
         }
         topRow.addView(lockChip)
 
-        if (!viewOnly) {
-            scrollChip = makeActionChip(if (prefs.showScrollPad) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt") {
-                val next = !prefs.showScrollPad
-                prefs.showScrollPad = next
-                scrollPad?.visibility = if (next) View.VISIBLE else View.GONE
-                scrollChip.text = if (next) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt"
-            }
-            topRow.addView(scrollChip)
+        scrollChip = makeActionChip(if (prefs.showScrollPad) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt") {
+            val next = !prefs.showScrollPad
+            prefs.showScrollPad = next
+            scrollPad?.visibility = if (next) View.VISIBLE else View.GONE
+            scrollChip.text = if (next) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt"
         }
+        topRow.addView(scrollChip)
+
+        // Nút bật nhanh chế độ Chia đôi 2 máy ngay trong phiên
+        addDualBtn = makeActionChip("◫ +Máy 2", bgColor = Color.argb(215, 14, 116, 144)) {
+            showPickSecondMachineDialog()
+        }
+        topRow.addView(addDualBtn)
 
         topRow.addView(makeActionChip("⚙ Tốc độ & Hình") { showQuickSettings() })
         topRow.addView(makeActionChip("🔄") { toggleOrientation() })
 
         statsTxt = TextView(this).apply {
             text = "…"
-            setTextColor(Color.argb(195, 210, 222, 240))
+            setTextColor(Color.argb(205, 210, 224, 245))
             textSize = 11f
+            maxLines = 1
             setPadding(dp(6f), 0, dp(6f), 0)
         }
         topRow.addView(statsTxt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -321,51 +398,98 @@ class ScreenActivity : AppCompatActivity() {
         topRow.addView(makeActionChip("Ẩn") {
             setOverlayVisible(false)
         })
-        topRow.addView(makeActionChip("✕", bgColor = Color.argb(210, 185, 45, 45)) {
+        topRow.addView(makeActionChip("✕", bgColor = Color.argb(215, 185, 45, 45)) {
             releaseAllHeldInputs()
             finish()
         })
         controlOverlay.addView(topRow)
 
-        // Hàng 2: Dải phím cảm ứng nhạy + nút cuộn trang & chuột giữa
-        if (!viewOnly) {
-            val scroll = HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                setPadding(0, dp(4f), 0, 0)
-            }
-            val keyRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            keyRow.addView(makeKeyBtn("Esc", vk = 0x1B))
-            keyRow.addView(makeKeyBtn("Tab", vk = 0x09))
-            keyRow.addView(makeModifierBtn("Ctrl", 0x11))
-            keyRow.addView(makeModifierBtn("Alt", 0x12))
-            keyRow.addView(makeModifierBtn("Shift", 0x10))
-            keyRow.addView(makeModifierBtn("⊞ Win", 0x5B))
-            keyRow.addView(makeMouseTapBtn("🖱 Giữa", "m"))
-            keyRow.addView(makeKeyBtn("PgUp", vk = 0x21, repeatable = true))
-            keyRow.addView(makeKeyBtn("PgDn", vk = 0x22, repeatable = true))
-            keyRow.addView(makeKeyBtn("⌫", vk = 0x08, repeatable = true))
-            keyRow.addView(makeKeyBtn("↵", vk = 0x0D, repeatable = true))
-            keyRow.addView(makeKeyBtn("Space", vk = 0x20, repeatable = true))
-            keyRow.addView(makeKeyBtn("←", vk = 0x25, repeatable = true))
-            keyRow.addView(makeKeyBtn("↑", vk = 0x26, repeatable = true))
-            keyRow.addView(makeKeyBtn("↓", vk = 0x28, repeatable = true))
-            keyRow.addView(makeKeyBtn("→", vk = 0x27, repeatable = true))
-            keyRow.addView(makeKeyBtn("Del", vk = 0x2E, repeatable = true))
-            keyRow.addView(makeComboBtn("Copy", intArrayOf(0x11, 0x43)))
-            keyRow.addView(makeComboBtn("Paste", intArrayOf(0x11, 0x56)))
-            keyRow.addView(makeComboBtn("Undo", intArrayOf(0x11, 0x5A)))
-            keyRow.addView(makeComboBtn("Ctrl+A", intArrayOf(0x11, 0x41)))
-            keyRow.addView(makeComboBtn("Alt+Tab", intArrayOf(0x12, 0x09)))
-            keyRow.addView(makeComboBtn("Alt+F4", intArrayOf(0x12, 0x73)))
-            keyRow.addView(makeKeyBtn("F5", vk = 0x74))
-
-            scroll.addView(keyRow)
-            controlOverlay.addView(scroll)
+        // Hàng chuyên dụng khi đang Chia đôi 2 máy trên màn 12.7"
+        dualToolbarRow = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(4f), 0, 0)
+            visibility = View.GONE
         }
+        dualRowInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        focus1Chip = makeActionChip("1 · Máy 1") {
+            setActivePane(0, requestPointerLock = false)
+        }
+        focus2Chip = makeActionChip("2 · Máy 2") {
+            setActivePane(1, requestPointerLock = false)
+        }
+        splitOrientChip = makeActionChip(splitOrientLabel()) {
+            prefs.splitVertical = !prefs.splitVertical
+            maximizedIdx = -1
+            refreshSplitLayout()
+        }
+        val swapChip = makeActionChip("⇄ Đổi chỗ") {
+            swappedOrder = !swappedOrder
+            refreshSplitLayout()
+        }
+        val resetHalfChip = makeActionChip("50:50") {
+            prefs.splitRatio = 0.5f
+            maximizedIdx = -1
+            refreshSplitLayout()
+        }
+        maxSplitChip = makeActionChip("⛶ Phóng 1 máy") {
+            maximizedIdx = if (maximizedIdx >= 0) -1 else activeIdx
+            refreshSplitLayout()
+        }
+        val closeSecondChip = makeActionChip("✕ Đóng máy phụ", bgColor = Color.argb(195, 153, 27, 27)) {
+            if (panes.size >= 2) {
+                // Đóng máy không active (hoặc đóng Máy 2 nếu muốn giữ Máy 1)
+                val targetClose = panes.getOrNull(1) ?: return@makeActionChip
+                closePane(targetClose)
+            }
+        }
+        dualRowInner.addView(focus1Chip)
+        dualRowInner.addView(focus2Chip)
+        dualRowInner.addView(splitOrientChip)
+        dualRowInner.addView(swapChip)
+        dualRowInner.addView(resetHalfChip)
+        dualRowInner.addView(maxSplitChip)
+        dualRowInner.addView(closeSecondChip)
+        dualToolbarRow.addView(dualRowInner)
+        controlOverlay.addView(dualToolbarRow)
+
+        // Hàng phím cảm ứng nhanh (gửi vào máy đang Active)
+        val keyScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(4f), 0, 0)
+        }
+        val keyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        keyRow.addView(makeKeyBtn("Esc", vk = 0x1B))
+        keyRow.addView(makeKeyBtn("Tab", vk = 0x09))
+        keyRow.addView(makeModifierBtn("Ctrl", 0x11))
+        keyRow.addView(makeModifierBtn("Alt", 0x12))
+        keyRow.addView(makeModifierBtn("Shift", 0x10))
+        keyRow.addView(makeModifierBtn("⊞ Win", 0x5B))
+        keyRow.addView(makeMouseTapBtn("🖱 Giữa", "m"))
+        keyRow.addView(makeKeyBtn("PgUp", vk = 0x21, repeatable = true))
+        keyRow.addView(makeKeyBtn("PgDn", vk = 0x22, repeatable = true))
+        keyRow.addView(makeKeyBtn("⌫", vk = 0x08, repeatable = true))
+        keyRow.addView(makeKeyBtn("↵", vk = 0x0D, repeatable = true))
+        keyRow.addView(makeKeyBtn("Space", vk = 0x20, repeatable = true))
+        keyRow.addView(makeKeyBtn("←", vk = 0x25, repeatable = true))
+        keyRow.addView(makeKeyBtn("↑", vk = 0x26, repeatable = true))
+        keyRow.addView(makeKeyBtn("↓", vk = 0x28, repeatable = true))
+        keyRow.addView(makeKeyBtn("→", vk = 0x27, repeatable = true))
+        keyRow.addView(makeKeyBtn("Del", vk = 0x2E, repeatable = true))
+        keyRow.addView(makeComboBtn("Copy", intArrayOf(0x11, 0x43)))
+        keyRow.addView(makeComboBtn("Paste", intArrayOf(0x11, 0x56)))
+        keyRow.addView(makeComboBtn("Undo", intArrayOf(0x11, 0x5A)))
+        keyRow.addView(makeComboBtn("Ctrl+A", intArrayOf(0x11, 0x41)))
+        keyRow.addView(makeComboBtn("Alt+Tab", intArrayOf(0x12, 0x09)))
+        keyRow.addView(makeComboBtn("Alt+F4", intArrayOf(0x12, 0x73)))
+        keyRow.addView(makeKeyBtn("F5", vk = 0x74))
+        keyScroll.addView(keyRow)
+        controlOverlay.addView(keyScroll)
 
         val overlayLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -376,15 +500,15 @@ class ScreenActivity : AppCompatActivity() {
         }
         rootLayout.addView(controlOverlay, overlayLp)
 
-        // 5. CHẤM TRÒN NHỎ BÁO KẾT NỐI (Xanh = kết nối 1Gbps mượt, Đỏ = đang nối lại)
+        // 5. Chấm tròn nổi báo kết nối tổng (Xanh = đủ máy mượt, Vàng = 1/2 máy đang nối, Đỏ = mất mạng)
         dotBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor("#FF5252"))
-            setStroke(dp(1.5f), Color.argb(190, 255, 255, 255))
+            setStroke(dp(1.5f), Color.argb(195, 255, 255, 255))
         }
         statusDot = View(this).apply {
             background = dotBg
-            elevation = dp(8f).toFloat()
+            elevation = dp(11f).toFloat()
         }
         setupDraggableDot(statusDot, rootLayout)
         val dotSize = dp(15f)
@@ -394,26 +518,448 @@ class ScreenActivity : AppCompatActivity() {
         rootLayout.addView(statusDot, dotLp)
 
         setContentView(rootLayout)
-        canvasView.requestFocus()
-        canvasView.requestHwPointerLock()
     }
 
     /**
-     * Thanh nút cuộn nổi chuyên dụng ngay trên màn hình App:
-     *  - Giữ tay cầm `⠿` để kéo tới vị trí thuận tay nhất
-     *  - Nút `▲` / `▼`: bấm cuộn từng nấc, nhấn giữ để cuộn liên tục siêu mượt
-     *  - Dải cảm ứng `⇅` ở giữa: vuốt dọc/ngang như con lăn chuột thật, chạm nhanh = Click chuột giữa (`m`)
+     * Thanh phân cách kéo thả mượt ở giữa 2 máy (kéo để chỉnh tỉ lệ 25%..75%, chạm đúp để cân 50:50).
      */
+    private fun buildSplitterHandle() {
+        dividerLineView = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1E293B"))
+        }
+        dividerHandleView = View(this).apply {
+            background = roundBg(Color.parseColor("#64748B"), 4f)
+        }
+        dividerTouchView = object : FrameLayout(this) {
+            override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                val w = r - l
+                val h = b - t
+                val verticalSplit = prefs.splitVertical
+                if (!verticalSplit) {
+                    val lineW = dp(5f)
+                    val lx = (w - lineW) / 2
+                    dividerLineView.layout(lx, 0, lx + lineW, h)
+                    val hw = dp(3f)
+                    val hh = dp(42f)
+                    dividerHandleView.layout((w - hw) / 2, (h - hh) / 2, (w + hw) / 2, (h + hh) / 2)
+                } else {
+                    val lineH = dp(5f)
+                    val ly = (h - lineH) / 2
+                    dividerLineView.layout(0, ly, w, ly + lineH)
+                    val hw = dp(42f)
+                    val hh = dp(3f)
+                    dividerHandleView.layout((w - hw) / 2, (h - hh) / 2, (w + hw) / 2, (h + hh) / 2)
+                }
+            }
+        }.apply {
+            visibility = View.GONE
+            elevation = dp(6f).toFloat()
+            addView(dividerLineView)
+            addView(dividerHandleView)
+
+            var lastTapMs = 0L
+            var dragging = false
+            val activeHandleBg = roundBg(Color.parseColor("#38BDF8"), 4f)
+            val idleHandleBg = roundBg(Color.parseColor("#94A3B8"), 4f)
+            dividerHandleView.background = idleHandleBg
+
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        val now = ev.eventTime
+                        if (now - lastTapMs < 300L) {
+                            // Nhấp đúp thanh chia -> đưa ngay về chính giữa 50:50
+                            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            prefs.splitRatio = 0.5f
+                            stageLayout.requestLayout()
+                            lastTapMs = 0L
+                            dragging = false
+                            return@setOnTouchListener true
+                        }
+                        lastTapMs = now
+                        dragging = true
+                        dividerHandleView.background = activeHandleBg
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (dragging && stageLayout.width > 0 && stageLayout.height > 0) {
+                            val loc = IntArray(2)
+                            stageLayout.getLocationOnScreen(loc)
+                            val relX = ev.rawX - loc[0]
+                            val relY = ev.rawY - loc[1]
+                            val rawRatio = if (!prefs.splitVertical) {
+                                relX / stageLayout.width.toFloat()
+                            } else {
+                                relY / stageLayout.height.toFloat()
+                            }
+                            val snapped = if (abs(rawRatio - 0.5f) < 0.022f) 0.5f else rawRatio.coerceIn(0.25f, 0.75f)
+                            if (snapped == 0.5f && prefs.splitRatio != 0.5f) {
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            if (abs(snapped - prefs.splitRatio) > 0.003f) {
+                                prefs.splitRatio = snapped
+                                stageLayout.requestLayout()
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
+                        dividerHandleView.background = idleHandleBg
+                        if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE) {
+                            activePane?.canvasView?.requestHwPointerLock()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun layoutPanesAndDivider(totalW: Int, totalH: Int) {
+        if (totalW <= 0 || totalH <= 0 || panes.isEmpty()) return
+
+        if (panes.size == 1) {
+            dividerTouchView.visibility = View.GONE
+            val p0 = panes[0].containerView
+            p0.visibility = View.VISIBLE
+            p0.measure(
+                View.MeasureSpec.makeMeasureSpec(totalW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(totalH, View.MeasureSpec.EXACTLY)
+            )
+            p0.layout(0, 0, totalW, totalH)
+            return
+        }
+
+        // Đang có 2 máy: kiểm tra nếu người dùng đang bật "Tạm phóng to 1 máy"
+        if (maximizedIdx in 0..1) {
+            dividerTouchView.visibility = View.GONE
+            for (i in panes.indices) {
+                val cv = panes[i].containerView
+                if (i == maximizedIdx) {
+                    cv.visibility = View.VISIBLE
+                    cv.measure(
+                        View.MeasureSpec.makeMeasureSpec(totalW, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(totalH, View.MeasureSpec.EXACTLY)
+                    )
+                    cv.layout(0, 0, totalW, totalH)
+                } else {
+                    cv.visibility = View.INVISIBLE
+                    cv.layout(0, 0, 1, 1)
+                }
+            }
+            return
+        }
+
+        // Chia đôi 2 máy trực tiếp trên màn hình 12.7"
+        val firstPane = if (!swappedOrder) panes[0] else panes[1]
+        val secondPane = if (!swappedOrder) panes[1] else panes[0]
+        firstPane.containerView.visibility = View.VISIBLE
+        secondPane.containerView.visibility = View.VISIBLE
+        dividerTouchView.visibility = View.VISIBLE
+
+        val ratio = prefs.splitRatio.coerceIn(0.25f, 0.75f)
+        val visualGap = dp(5f)
+        val touchZone = dp(26f)
+
+        if (!prefs.splitVertical) {
+            // Chia Trái | Phải
+            val w1 = ((totalW - visualGap) * ratio).toInt().coerceIn(dp(120f), totalW - dp(120f))
+            val w2 = (totalW - visualGap - w1).coerceAtLeast(dp(120f))
+            firstPane.containerView.measure(
+                View.MeasureSpec.makeMeasureSpec(w1, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(totalH, View.MeasureSpec.EXACTLY)
+            )
+            firstPane.containerView.layout(0, 0, w1, totalH)
+
+            val x2 = w1 + visualGap
+            secondPane.containerView.measure(
+                View.MeasureSpec.makeMeasureSpec(w2, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(totalH, View.MeasureSpec.EXACTLY)
+            )
+            secondPane.containerView.layout(x2, 0, totalW, totalH)
+
+            val cx = w1 + visualGap / 2
+            dividerTouchView.measure(
+                View.MeasureSpec.makeMeasureSpec(touchZone, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(totalH, View.MeasureSpec.EXACTLY)
+            )
+            dividerTouchView.layout(cx - touchZone / 2, 0, cx + touchZone / 2, totalH)
+        } else {
+            // Chia Trên / Dưới
+            val h1 = ((totalH - visualGap) * ratio).toInt().coerceIn(dp(100f), totalH - dp(100f))
+            val h2 = (totalH - visualGap - h1).coerceAtLeast(dp(100f))
+            firstPane.containerView.measure(
+                View.MeasureSpec.makeMeasureSpec(totalW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h1, View.MeasureSpec.EXACTLY)
+            )
+            firstPane.containerView.layout(0, 0, totalW, h1)
+
+            val y2 = h1 + visualGap
+            secondPane.containerView.measure(
+                View.MeasureSpec.makeMeasureSpec(totalW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h2, View.MeasureSpec.EXACTLY)
+            )
+            secondPane.containerView.layout(0, y2, totalW, totalH)
+
+            val cy = h1 + visualGap / 2
+            dividerTouchView.measure(
+                View.MeasureSpec.makeMeasureSpec(totalW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(touchZone, View.MeasureSpec.EXACTLY)
+            )
+            dividerTouchView.layout(0, cy - touchZone / 2, totalW, cy + touchZone / 2)
+        }
+        dividerTouchView.bringToFront()
+    }
+
+    private fun refreshSplitLayout() {
+        val dual = isDualMode
+        addDualBtn.visibility = if (dual) View.GONE else View.VISIBLE
+        dualToolbarRow.visibility = if (dual) View.VISIBLE else View.GONE
+        dividerTouchView.visibility = if (dual && maximizedIdx < 0) View.VISIBLE else View.GONE
+        updatePaneDecorsAndIsolation()
+        refreshDualToolbarLabels()
+        stageLayout.requestLayout()
+    }
+
+    private fun splitOrientLabel(): String {
+        return if (!prefs.splitVertical) "◫ Chia: Trái | Phải" else "⊟ Chia: Trên / Dưới"
+    }
+
+    private fun refreshDualToolbarLabels() {
+        if (!isDualMode) return
+        val p0 = panes[0]
+        val p1 = panes[1]
+        val active0 = (activeIdx == 0)
+        focus1Chip.text = (if (active0) "● " else "○ ") + "1: ${p0.displayName}"
+        focus1Chip.background = roundBg(
+            if (active0) Color.parseColor("#0284C7") else Color.argb(175, 42, 48, 62),
+            8f,
+            if (active0) Color.WHITE else 0,
+            if (active0) 1f else 0f
+        )
+        focus2Chip.text = (if (!active0) "● " else "○ ") + "2: ${p1.displayName}"
+        focus2Chip.background = roundBg(
+            if (!active0) Color.parseColor("#0284C7") else Color.argb(175, 42, 48, 62),
+            8f,
+            if (!active0) Color.WHITE else 0,
+            if (!active0) 1f else 0f
+        )
+        splitOrientChip.text = splitOrientLabel()
+        maxSplitChip.text = if (maximizedIdx >= 0) "⊞ Hiện cả 2 máy" else "⛶ Phóng 1 máy"
+        updateOverlayStatsText()
+    }
+
+    private fun updateOverlayStatsText() {
+        if (controlOverlay.visibility != View.VISIBLE) return
+        statsTxt.text = if (!isDualMode) {
+            activePane?.latestStatsText ?: "…"
+        } else {
+            val s1 = panes.getOrNull(0)?.latestStatsText?.substringBefore(" · 🔒") ?: "…"
+            val s2 = panes.getOrNull(1)?.latestStatsText?.substringBefore(" · 🔒") ?: "…"
+            "[1] $s1   |   [2] $s2"
+        }
+    }
+
+    private fun updateGlobalDotColor() {
+        if (panes.isEmpty()) return
+        val onlineCount = panes.count { it.connected.get() }
+        val color = when {
+            onlineCount == panes.size -> Color.parseColor("#00E676")
+            onlineCount > 0 -> Color.parseColor("#FFB300")
+            else -> Color.parseColor("#FF5252")
+        }
+        dotBg.setColor(color)
+    }
+
+    private fun setActivePane(newIdx: Int, requestPointerLock: Boolean) {
+        if (panes.isEmpty()) return
+        val clamped = newIdx.coerceIn(0, panes.lastIndex)
+        if (clamped != activeIdx) {
+            panes.getOrNull(activeIdx)?.let { prev ->
+                prev.releaseHwKeysOnly()
+                prev.canvasView.releaseHwPointerLock()
+            }
+            activeIdx = clamped
+            if (maximizedIdx >= 0) {
+                maximizedIdx = activeIdx
+                stageLayout.requestLayout()
+            }
+        }
+        syncModifierChipsUi()
+        updatePaneDecorsAndIsolation()
+        refreshDualToolbarLabels()
+        val ap = activePane ?: return
+        if (!softKeyboardVisible) {
+            ap.canvasView.requestFocus()
+        }
+        if (requestPointerLock && prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible) {
+            ap.canvasView.requestHwPointerLock()
+        }
+    }
+
+    /**
+     * Xử lý kéo chuột rời 1000Hz đi xuyên qua vạch chia sang máy bên cạnh như Dual-Monitor thực thụ.
+     */
+    private fun handleMouseEdgeCross(fromPane: RemoteSessionPane, normPos: Float) {
+        if (!isDualMode || maximizedIdx >= 0) return
+        val otherIdx = if (panes.indexOf(fromPane) == 0) 1 else 0
+        val toPane = panes.getOrNull(otherIdx) ?: return
+        val firstPane = if (!swappedOrder) panes[0] else panes[1]
+        // Nếu từ máy bên Trái/Trên bay sang máy bên Phải/Dưới -> đáp vào mép Trái/Trên (-1) của máy đích
+        val entryEdgeDir = if (fromPane === firstPane) -1 else +1
+        mainHandler.post {
+            setActivePane(otherIdx, requestPointerLock = true)
+            toPane.canvasView.placeCursorFromEdgeCross(entryEdgeDir, prefs.splitVertical, normPos)
+        }
+    }
+
+    private fun updatePaneDecorsAndIsolation() {
+        val dual = isDualMode
+        val allowLock = prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible
+        val allowCross = dual && maximizedIdx < 0 && prefs.edgeCrossMouse
+        val firstPane = if (!swappedOrder) panes.getOrNull(0) else panes.getOrNull(1)
+
+        for (i in panes.indices) {
+            val p = panes[i]
+            val isAct = (i == activeIdx)
+            val neighborDir = if (!dual || maximizedIdx >= 0) {
+                0
+            } else if (p === firstPane) {
+                +1 // Máy kia nằm bên Phải (hoặc bên Dưới)
+            } else {
+                -1 // Máy kia nằm bên Trái (hoặc bên Trên)
+            }
+            p.updateDualDecor(
+                isDualMode = dual,
+                isActive = isAct,
+                neighborDir = neighborDir,
+                splitVertical = prefs.splitVertical,
+                allowEdgeCross = allowCross
+            )
+            p.syncPrefsToCanvas(isolateLocked = allowLock)
+            if (!isAct || !allowLock) {
+                p.canvasView.releaseHwPointerLock()
+            }
+        }
+    }
+
+    private fun syncAllPanesPrefs() {
+        val allowLock = prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible
+        for (p in panes) {
+            p.syncPrefsToCanvas(isolateLocked = allowLock)
+        }
+    }
+
+    /**
+     * Thêm máy thứ 2 ngay khi đang điều khiển Máy 1 (không ngắt luồng Máy 1).
+     */
+    private fun showPickSecondMachineDialog() {
+        if (isDualMode) return
+        canvasViewReleaseAllLocks()
+        val curHost = panes.firstOrNull()?.host ?: ""
+        val savedMap = prefs.getHosts()
+        val candidates = savedMap.values
+            .filter { it.host != curHost }
+            .sortedByDescending { it.lastUsed }
+
+        val labels = ArrayList<String>()
+        for (c in candidates) {
+            val disp = if (LanLinkProto.isRelayHost(c.host)) "ID ${LanLinkProto.fmtId(c.host.drop(1))}" else c.host
+            labels.add("🖥  ${c.name}  ($disp)")
+        }
+        labels.add("➕  Nhập IP hoặc ID máy thứ 2 mới...")
+
+        AlertDialog.Builder(this)
+            .setTitle("◫ Chọn máy thứ 2 để Chia đôi màn 12.7\"")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < candidates.size) {
+                    val picked = candidates[which]
+                    attachSecondMachine(picked.host, picked.port, picked.password, picked.name, viewOnly = false)
+                } else {
+                    showManualSecondHostDialog()
+                }
+            }
+            .setNegativeButton("Hủy") { _, _ -> restorePointerLockIfNeeded() }
+            .show()
+    }
+
+    private fun showManualSecondHostDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(12f), dp(20f), dp(4f))
+        }
+        val addrEd = EditText(this).apply { hint = "IP máy 2 (vd 192.168.1.5) hoặc ID 9 số" }
+        val pwEd = EditText(this).apply {
+            hint = "Mật khẩu (trong LAN để trống được)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        box.addView(addrEd)
+        box.addView(pwEd)
+        AlertDialog.Builder(this)
+            .setTitle("➕ Kết nối thêm Máy thứ 2")
+            .setView(box)
+            .setPositiveButton("Ghép đôi ngay") { _, _ ->
+                val raw = addrEd.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    val (h, p) = LanLinkProto.parseAddr(raw, LanLinkProto.PORT)
+                    if (h == panes.firstOrNull()?.host) {
+                        Toast.makeText(this, "Máy này đang mở ở khung 1 rồi!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val pw = pwEd.text.toString().trim()
+                        val nm = prefs.getHosts()[h]?.name ?: h
+                        prefs.upsertHost(SavedHost(host = h, name = nm, port = p, password = pw, lastUsed = System.currentTimeMillis()))
+                        attachSecondMachine(h, p, pw, nm, viewOnly = false)
+                    }
+                }
+            }
+            .setNegativeButton("Hủy") { _, _ -> restorePointerLockIfNeeded() }
+            .show()
+    }
+
+    private fun attachSecondMachine(host2: String, port2: Int, pw2: String, name2: String, viewOnly: Boolean) {
+        if (isDualMode || host2.isBlank()) return
+        val p2 = createAndAttachPane(1, host2, port2, pw2, name2, viewOnly)
+        panes.add(p2)
+        swappedOrder = false
+        maximizedIdx = -1
+        panes.firstOrNull()?.host?.let { h1 -> prefs.setLastDualPair(h1, host2) }
+        refreshSplitLayout()
+        setActivePane(1, requestPointerLock = false)
+        p2.start()
+        setOverlayVisible(false)
+        Toast.makeText(this, "◫ Đã chia đôi: ${panes[0].displayName}  |  $name2", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun closePane(target: RemoteSessionPane) {
+        val idx = panes.indexOf(target)
+        if (idx < 0) return
+        target.stop()
+        stageLayout.removeView(target.containerView)
+        panes.removeAt(idx)
+        if (panes.isEmpty()) {
+            finish()
+            return
+        }
+        swappedOrder = false
+        maximizedIdx = -1
+        activeIdx = 0
+        refreshSplitLayout()
+        setActivePane(0, requestPointerLock = true)
+        updateGlobalDotColor()
+    }
+
     private fun buildFloatingScrollPad(parent: FrameLayout): LinearLayout {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = roundBg(Color.argb(168, 18, 22, 30), 18f, Color.argb(68, 255, 255, 255), 1f)
             setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
-            elevation = dp(6f).toFloat()
+            elevation = dp(8f).toFloat()
         }
 
-        // Tay nắm kéo vị trí thanh cuộn
         val grip = TextView(this).apply {
             text = "⠿"
             setTextColor(Color.argb(165, 200, 210, 230))
@@ -468,9 +1014,10 @@ class ScreenActivity : AppCompatActivity() {
                 val repeatScroll = object : Runnable {
                     override fun run() {
                         if (isPressed) {
-                            val step = (baseDelta * prefs.scrollSpeed).toInt()
-                            pendingWheelV.addAndGet(step)
-                            synchronized(sendWake) { sendWake.notify() }
+                            val ap = activePane
+                            if (ap != null && !ap.viewOnly) {
+                                ap.addWheelDelta((baseDelta * prefs.scrollSpeed).toInt(), horiz = false)
+                            }
                             mainHandler.postDelayed(this, 32L)
                         }
                     }
@@ -482,9 +1029,10 @@ class ScreenActivity : AppCompatActivity() {
                             v.isPressed = true
                             v.background = pressedBg
                             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            val step = (baseDelta * prefs.scrollSpeed).toInt()
-                            pendingWheelV.addAndGet(step)
-                            synchronized(sendWake) { sendWake.notify() }
+                            val ap = activePane
+                            if (ap != null && !ap.viewOnly) {
+                                ap.addWheelDelta((baseDelta * prefs.scrollSpeed).toInt(), horiz = false)
+                            }
                             mainHandler.removeCallbacks(repeatScroll)
                             mainHandler.postDelayed(repeatScroll, 220L)
                             true
@@ -493,9 +1041,7 @@ class ScreenActivity : AppCompatActivity() {
                             v.isPressed = false
                             v.background = normalBg
                             mainHandler.removeCallbacks(repeatScroll)
-                            if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE) {
-                                canvasView.requestHwPointerLock()
-                            }
+                            restorePointerLockIfNeeded()
                             true
                         }
                         else -> false
@@ -506,7 +1052,6 @@ class ScreenActivity : AppCompatActivity() {
 
         box.addView(makeScrollArrow("▲", +140))
 
-        // Dải vuốt con lăn mượt ở giữa + Chạm nhanh = Chuột giữa (Middle Click)
         val stripNormalBg = roundBg(Color.argb(150, 32, 38, 52), 11f, Color.argb(55, 255, 255, 255), 1f)
         val stripActiveBg = roundBg(Color.argb(210, 31, 111, 235), 11f, Color.WHITE, 1f)
         val wheelStrip = TextView(this).apply {
@@ -553,15 +1098,14 @@ class ScreenActivity : AppCompatActivity() {
                         if (!scrolled && hypot(ev.rawX - startX, ev.rawY - startY) > slop * 0.45f) {
                             scrolled = true
                         }
-                        if (scrolled) {
-                            // Kéo xuống trên thanh cuộn = cuộn nội dung xuống (-delta), kéo lên = cuộn nội dung lên (+delta)
+                        val ap = activePane
+                        if (scrolled && ap != null && !ap.viewOnly) {
                             val pxPerNotch = (13f / prefs.scrollSpeed.coerceAtLeast(0.4f)) * resources.displayMetrics.density
                             accY += -dy * 120f / pxPerNotch
                             val stepsY = accY.toInt()
                             if (abs(stepsY) >= 24) {
                                 accY -= stepsY
-                                pendingWheelV.addAndGet(stepsY)
-                                synchronized(sendWake) { sendWake.notify() }
+                                ap.addWheelDelta(stepsY, horiz = false)
                                 if (abs(stepsY) >= 90) {
                                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
@@ -570,23 +1114,21 @@ class ScreenActivity : AppCompatActivity() {
                             val stepsX = accX.toInt()
                             if (abs(stepsX) >= 36) {
                                 accX -= stepsX
-                                pendingWheelH.addAndGet(stepsX)
-                                synchronized(sendWake) { sendWake.notify() }
+                                ap.addWheelDelta(stepsX, horiz = true)
                             }
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         v.background = stripNormalBg
-                        if (!scrolled && (ev.eventTime - downAt) < 260L) {
+                        val ap = activePane
+                        if (!scrolled && (ev.eventTime - downAt) < 260L && ap != null && !ap.viewOnly) {
                             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            val (cx, cy) = canvasView.currentCursor()
-                            enqueueRaw("{\"t\":\"md\",\"b\":\"m\",\"x\":$cx,\"y\":$cy}")
-                            enqueueRaw("{\"t\":\"mu\",\"b\":\"m\",\"x\":$cx,\"y\":$cy}")
+                            val (cx, cy) = ap.canvasView.currentCursor()
+                            ap.enqueueRaw("{\"t\":\"md\",\"b\":\"m\",\"x\":$cx,\"y\":$cy}")
+                            ap.enqueueRaw("{\"t\":\"mu\",\"b\":\"m\",\"x\":$cx,\"y\":$cy}")
                         }
-                        if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE) {
-                            canvasView.requestHwPointerLock()
-                        }
+                        restorePointerLockIfNeeded()
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
@@ -598,21 +1140,12 @@ class ScreenActivity : AppCompatActivity() {
             }
         }
         box.addView(wheelStrip)
-
         box.addView(makeScrollArrow("▼", -140))
         return box
     }
 
-    /**
-     * CÔ LẬP BÀN PHÍM & CHUỘT VẬT LÝ 100% CHO PC:
-     *  - Chặn toàn bộ phím rời (Esc, Tab, Alt+Tab, Win/Meta, F1..F12, Mũi tên, Chữ, Số, Chuột phải Back...)
-     *    trước khi hệ điều hành Android của máy tính bảng kịp xử lý.
-     *  - Tổ hợp khẩn cấp `Ctrl + Alt + Esc` trên phím rời: bật/tắt tạm thời khóa trỏ chuột nếu cần bấm sang thanh công cụ.
-     */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
-
-        // Cho phép nút Tăng/Giảm âm lượng cứng bên hông máy tính bảng chỉnh loa máy tính bảng
         if (code == KeyEvent.KEYCODE_VOLUME_UP ||
             code == KeyEvent.KEYCODE_VOLUME_DOWN ||
             code == KeyEvent.KEYCODE_VOLUME_MUTE
@@ -620,29 +1153,37 @@ class ScreenActivity : AppCompatActivity() {
             return super.dispatchKeyEvent(event)
         }
 
-        // Chặn tuyệt đối sự kiện chuột phải / nút phụ biến thành nút Back trên một số ROM máy tính bảng Android
         if (code == KeyEvent.KEYCODE_BACK && (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
             return true
         }
 
         if (HwKeyMap.isHardwareKey(event)) {
             hwKeyboardSeen = true
-            if (viewOnly) {
-                return if (prefs.isolatePeripherals) true else super.dispatchKeyEvent(event)
+            val ap = activePane ?: return super.dispatchKeyEvent(event)
+
+            // Phím tắt chuyển nhanh KVM giữa Máy 1 <-> Máy 2 trên bàn phím vật lý: Ctrl + Alt + Tab (hoặc Ctrl + Alt + ` )
+            if (isDualMode && event.isCtrlPressed && event.isAltPressed &&
+                (code == KeyEvent.KEYCODE_TAB || code == KeyEvent.KEYCODE_GRAVE)
+            ) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val nextIdx = if (activeIdx == 0) 1 else 0
+                    setActivePane(nextIdx, requestPointerLock = true)
+                    Toast.makeText(this, "⇄ Đang điều khiển [${nextIdx + 1}] ${panes[nextIdx].displayName}", Toast.LENGTH_SHORT).show()
+                }
+                return true
             }
 
             // Phím tắt mở/khóa nhanh con trỏ chuột trên phím rời: Ctrl + Alt + Esc
             if (code == KeyEvent.KEYCODE_ESCAPE && event.isCtrlPressed && event.isAltPressed) {
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    releaseHwKeysOnly()
+                    for (p in panes) p.releaseHwKeysOnly()
                     tempPointerUnlocked = !tempPointerUnlocked
                     if (tempPointerUnlocked) {
-                        canvasView.isolatePeripherals = false
-                        canvasView.releaseHwPointerLock()
+                        canvasViewReleaseAllLocks()
                         setOverlayVisible(true)
                         Toast.makeText(
                             this,
-                            "🔓 Tạm mở khóa trỏ chuột (bấm lại Ctrl+Alt+Esc hoặc click vào màn hình PC để khóa lại)",
+                            "🔓 Tạm mở khóa chuột rời (Ctrl+Alt+Esc khóa lại · Ctrl+Alt+Tab đổi máy)",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
@@ -653,7 +1194,10 @@ class ScreenActivity : AppCompatActivity() {
                 return true
             }
 
-            // Nếu bàn phím ảo đang lỡ bật khi người dùng bắt đầu gõ phím vật lý -> cất bàn phím ảo ngay để rộng màn hình
+            if (ap.viewOnly) {
+                return if (prefs.isolatePeripherals) true else super.dispatchKeyEvent(event)
+            }
+
             if (softKeyboardVisible && !manualKeyboardPinned && event.action == KeyEvent.ACTION_DOWN) {
                 showSoftKeyboard(false)
             }
@@ -661,26 +1205,16 @@ class ScreenActivity : AppCompatActivity() {
             val vk = if (code == KeyEvent.KEYCODE_BACK) 0x1B else HwKeyMap.toWindowsVk(code)
             if (vk != 0) {
                 when (event.action) {
-                    KeyEvent.ACTION_DOWN -> {
-                        val isMod = vk in 0x10..0x12 || vk in 0xA0..0xA5 || vk == 0x5B || vk == 0x5C
-                        if (!isMod || event.repeatCount == 0) {
-                            hwPressedVks.add(vk)
-                            enqueueRaw("{\"t\":\"kd\",\"vk\":$vk}")
-                        }
-                    }
-                    KeyEvent.ACTION_UP -> {
-                        hwPressedVks.remove(vk)
-                        enqueueRaw("{\"t\":\"ku\",\"vk\":$vk}")
-                    }
+                    KeyEvent.ACTION_DOWN -> ap.sendHwKey(vk, true, event.repeatCount)
+                    KeyEvent.ACTION_UP -> ap.sendHwKey(vk, false, event.repeatCount)
                 }
                 return true
             }
 
-            // Ký tự đặc biệt ngoài bảng VK chuẩn trên một số bàn phím quốc tế
             if (event.action == KeyEvent.ACTION_DOWN) {
                 val uni = event.unicodeChar
                 if (uni >= 32) {
-                    enqueueCmd(JSONObject().put("t", "tx").put("s", String(Character.toChars(uni))))
+                    ap.enqueueCmd(JSONObject().put("t", "tx").put("s", String(Character.toChars(uni))))
                     return true
                 }
             }
@@ -719,21 +1253,33 @@ class ScreenActivity : AppCompatActivity() {
         return if (prefs.isolatePeripherals) "🔒 Cô lập: Bật" else "🔓 Cô lập: Tắt"
     }
 
+    private fun canvasViewReleaseAllLocks() {
+        for (p in panes) {
+            p.canvasView.isolatePeripherals = false
+            p.canvasView.releaseHwPointerLock()
+        }
+    }
+
+    private fun restorePointerLockIfNeeded() {
+        if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible) {
+            updatePaneDecorsAndIsolation()
+            activePane?.canvasView?.requestFocus()
+            activePane?.canvasView?.requestHwPointerLock()
+        }
+    }
+
     private fun applyPeripheralIsolationState(showToast: Boolean) {
-        val activeLock = prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE
-        canvasView.isolatePeripherals = activeLock
         lockChip.text = lockChipLabel()
+        updatePaneDecorsAndIsolation()
+        val activeLock = prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible
         if (activeLock) {
-            canvasView.requestFocus()
-            canvasView.requestHwPointerLock()
+            activePane?.canvasView?.requestFocus()
+            activePane?.canvasView?.requestHwPointerLock()
             if (showToast) {
-                Toast.makeText(this, "🔒 Đã cô lập chuột & bàn phím riêng cho PC", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "🔒 Đã cô lập chuột & phím rời cho PC", Toast.LENGTH_SHORT).show()
             }
-        } else {
-            canvasView.releaseHwPointerLock()
-            if (showToast && !prefs.isolatePeripherals) {
-                Toast.makeText(this, "🔓 Đã tắt chế độ cô lập ngoại vi", Toast.LENGTH_SHORT).show()
-            }
+        } else if (showToast && !prefs.isolatePeripherals) {
+            Toast.makeText(this, "🔓 Đã tắt chế độ cô lập ngoại vi", Toast.LENGTH_SHORT).show()
         }
         enterImmersive()
     }
@@ -741,14 +1287,13 @@ class ScreenActivity : AppCompatActivity() {
     private fun setOverlayVisible(visible: Boolean) {
         controlOverlay.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
-            canvasView.releaseHwPointerLock()
+            canvasViewReleaseAllLocks()
+            refreshDualToolbarLabels()
+            updateOverlayStatsText()
         } else {
             tempPointerUnlocked = false
-            if (prefs.isolatePeripherals && !softKeyboardVisible) {
-                canvasView.isolatePeripherals = true
-                canvasView.requestFocus()
-                canvasView.requestHwPointerLock()
-            }
+            updatePaneDecorsAndIsolation()
+            restorePointerLockIfNeeded()
             enterImmersive()
         }
     }
@@ -806,13 +1351,6 @@ class ScreenActivity : AppCompatActivity() {
         }
     }
 
-    private fun setDotConnected(isOnline: Boolean) {
-        connected.set(isOnline)
-        mainHandler.post {
-            dotBg.setColor(if (isOnline) Color.parseColor("#00E676") else Color.parseColor("#FF5252"))
-        }
-    }
-
     private fun makeActionChip(label: String, bgColor: Int = Color.argb(175, 42, 48, 62), onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
@@ -845,18 +1383,23 @@ class ScreenActivity : AppCompatActivity() {
             lp.marginEnd = dp(4f)
             layoutParams = lp
             setOnTouchListener { v, ev ->
+                val ap = activePane
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.background = pressedBg
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        val (cx, cy) = canvasView.currentCursor()
-                        enqueueRaw("{\"t\":\"md\",\"b\":\"$btnCode\",\"x\":$cx,\"y\":$cy}")
+                        if (ap != null && !ap.viewOnly) {
+                            val (cx, cy) = ap.canvasView.currentCursor()
+                            ap.enqueueRaw("{\"t\":\"md\",\"b\":\"$btnCode\",\"x\":$cx,\"y\":$cy}")
+                        }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         v.background = normalBg
-                        val (cx, cy) = canvasView.currentCursor()
-                        enqueueRaw("{\"t\":\"mu\",\"b\":\"$btnCode\",\"x\":$cx,\"y\":$cy}")
+                        if (ap != null && !ap.viewOnly) {
+                            val (cx, cy) = ap.canvasView.currentCursor()
+                            ap.enqueueRaw("{\"t\":\"mu\",\"b\":\"$btnCode\",\"x\":$cx,\"y\":$cy}")
+                        }
                         true
                     }
                     else -> false
@@ -883,7 +1426,10 @@ class ScreenActivity : AppCompatActivity() {
             val repeatRun = object : Runnable {
                 override fun run() {
                     if (isPressed) {
-                        sendKeyTapWithMods(vk)
+                        val ap = activePane
+                        if (ap != null && !ap.viewOnly) {
+                            ap.sendKeyTapWithMods(vk) { syncModifierChipsUi() }
+                        }
                         mainHandler.postDelayed(this, 38L)
                     }
                 }
@@ -895,7 +1441,10 @@ class ScreenActivity : AppCompatActivity() {
                         v.isPressed = true
                         v.background = pressedBg
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        sendKeyTapWithMods(vk)
+                        val ap = activePane
+                        if (ap != null && !ap.viewOnly) {
+                            ap.sendKeyTapWithMods(vk) { syncModifierChipsUi() }
+                        }
                         if (repeatable) {
                             mainHandler.removeCallbacks(repeatRun)
                             mainHandler.postDelayed(repeatRun, 260L)
@@ -915,34 +1464,40 @@ class ScreenActivity : AppCompatActivity() {
     }
 
     private fun makeModifierBtn(label: String, vk: Int): TextView {
-        val offBg = roundBg(Color.argb(185, 50, 56, 72), 7f)
-        val onBg = roundBg(Color.parseColor("#1F6FEB"), 7f, Color.WHITE, 1f)
         val tv = TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
             textSize = 12.5f
             gravity = Gravity.CENTER
             minWidth = dp(44f)
-            background = offBg
+            background = roundBg(Color.argb(185, 50, 56, 72), 7f)
             setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             lp.marginEnd = dp(4f)
             layoutParams = lp
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                if (activeModVks.contains(vk)) {
-                    activeModVks.remove(vk)
-                    background = offBg
-                    enqueueRaw("{\"t\":\"ku\",\"vk\":$vk}")
-                } else {
-                    activeModVks.add(vk)
-                    background = onBg
-                    enqueueRaw("{\"t\":\"kd\",\"vk\":$vk}")
-                }
+                val ap = activePane ?: return@setOnClickListener
+                if (ap.viewOnly) return@setOnClickListener
+                ap.toggleLatchedMod(vk)
+                syncModifierChipsUi()
             }
         }
         latchedMods[vk] = tv
         return tv
+    }
+
+    private fun syncModifierChipsUi() {
+        mainHandler.post {
+            val activeSet = activePane?.activeModVks ?: emptySet()
+            for ((vk, tv) in latchedMods) {
+                tv.background = if (activeSet.contains(vk)) {
+                    roundBg(Color.parseColor("#1F6FEB"), 7f, Color.WHITE, 1f)
+                } else {
+                    roundBg(Color.argb(185, 50, 56, 72), 7f)
+                }
+            }
+        }
     }
 
     private fun makeComboBtn(label: String, vks: IntArray): TextView {
@@ -963,10 +1518,13 @@ class ScreenActivity : AppCompatActivity() {
                     MotionEvent.ACTION_DOWN -> {
                         v.background = pressedBg
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        releaseLatchedModsIfNeeded()
-                        val arr = JSONArray()
-                        for (k in vks) arr.put(k)
-                        enqueueCmd(JSONObject().put("t", "combo").put("vks", arr))
+                        val ap = activePane
+                        if (ap != null && !ap.viewOnly) {
+                            ap.releaseLatchedMods { syncModifierChipsUi() }
+                            val arr = JSONArray()
+                            for (k in vks) arr.put(k)
+                            ap.enqueueCmd(JSONObject().put("t", "combo").put("vks", arr))
+                        }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -979,38 +1537,11 @@ class ScreenActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendKeyTapWithMods(vk: Int) {
-        enqueueRaw("{\"t\":\"kd\",\"vk\":$vk}")
-        enqueueRaw("{\"t\":\"ku\",\"vk\":$vk}")
-        releaseLatchedModsIfNeeded()
-    }
-
-    private fun releaseLatchedModsIfNeeded() {
-        if (activeModVks.isEmpty()) return
-        val copy = activeModVks.toList()
-        activeModVks.clear()
-        for (vk in copy) {
-            enqueueRaw("{\"t\":\"ku\",\"vk\":$vk}")
-        }
-        mainHandler.post {
-            for ((_, tv) in latchedMods) {
-                tv.background = roundBg(Color.argb(185, 50, 56, 72), 7f)
-            }
-        }
-    }
-
-    private fun releaseHwKeysOnly() {
-        if (hwPressedVks.isEmpty()) return
-        val copy = hwPressedVks.toList()
-        hwPressedVks.clear()
-        for (vk in copy) {
-            enqueueRaw("{\"t\":\"ku\",\"vk\":$vk}")
-        }
-    }
-
     private fun releaseAllHeldInputs() {
-        releaseHwKeysOnly()
-        releaseLatchedModsIfNeeded()
+        for (p in panes) {
+            p.releaseAllHeldInputs()
+        }
+        syncModifierChipsUi()
     }
 
     private fun showSoftKeyboard(show: Boolean) {
@@ -1018,7 +1549,7 @@ class ScreenActivity : AppCompatActivity() {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return@post
             if (show) {
                 softKeyboardVisible = true
-                canvasView.releaseHwPointerLock()
+                canvasViewReleaseAllLocks()
                 imeEdit.requestFocus()
                 imeEdit.resetBuffer()
                 imm.showSoftInput(imeEdit, InputMethodManager.SHOW_IMPLICIT)
@@ -1028,18 +1559,15 @@ class ScreenActivity : AppCompatActivity() {
                 manualKeyboardPinned = false
                 imm.hideSoftInputFromWindow(imeEdit.windowToken, 0)
                 WindowInsetsControllerCompat(window, imeEdit).hide(WindowInsetsCompat.Type.ime())
-                canvasView.requestFocus()
-                if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE) {
-                    canvasView.isolatePeripherals = true
-                    canvasView.requestHwPointerLock()
-                }
+                updatePaneDecorsAndIsolation()
+                restorePointerLockIfNeeded()
                 enterImmersive()
             }
         }
     }
 
     private fun showQuickSettings() {
-        canvasView.releaseHwPointerLock()
+        canvasViewReleaseAllLocks()
         val scrollWrap = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1047,20 +1575,20 @@ class ScreenActivity : AppCompatActivity() {
         }
         scrollWrap.addView(box)
 
-        // 1. Tốc độ chuột vật lý gắn ngoài (USB / Bluetooth)
+        // 1. Tốc độ chuột vật lý gắn ngoài
         val hwSpeedLbl = TextView(this).apply {
-            text = String.format("🖱 Tốc độ chuột gắn ngoài (USB/Bluetooth): %.1fx", canvasView.hwMouseSpeed)
+            text = String.format("🖱 Tốc độ chuột gắn ngoài (USB/Bluetooth): %.1fx", prefs.hwMouseSpeed)
             textSize = 13.5f
         }
         box.addView(hwSpeedLbl)
         box.addView(SeekBar(this).apply {
-            max = 30 // 0.4x .. 3.4x
-            progress = ((canvasView.hwMouseSpeed - 0.4f) * 10f).toInt().coerceIn(0, 30)
+            max = 30
+            progress = ((prefs.hwMouseSpeed - 0.4f) * 10f).toInt().coerceIn(0, 30)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val sp = 0.4f + p * 0.1f
-                    canvasView.hwMouseSpeed = sp
                     prefs.hwMouseSpeed = sp
+                    syncAllPanesPrefs()
                     hwSpeedLbl.text = String.format("🖱 Tốc độ chuột gắn ngoài (USB/Bluetooth): %.1fx", sp)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -1070,19 +1598,19 @@ class ScreenActivity : AppCompatActivity() {
 
         // 2. Tốc độ con lăn cuộn trang
         val scrollLbl = TextView(this).apply {
-            text = String.format("⇅ Tốc độ cuộn chuột & thanh cuộn: %.2fx", canvasView.scrollSpeed)
+            text = String.format("⇅ Tốc độ cuộn chuột & thanh cuộn: %.2fx", prefs.scrollSpeed)
             textSize = 13.5f
             setPadding(0, dp(8f), 0, 0)
         }
         box.addView(scrollLbl)
         box.addView(SeekBar(this).apply {
-            max = 30 // 0.5x .. 3.5x
-            progress = ((canvasView.scrollSpeed - 0.5f) * 10f).toInt().coerceIn(0, 30)
+            max = 30
+            progress = ((prefs.scrollSpeed - 0.5f) * 10f).toInt().coerceIn(0, 30)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val sp = 0.5f + p * 0.1f
-                    canvasView.scrollSpeed = sp
                     prefs.scrollSpeed = sp
+                    syncAllPanesPrefs()
                     scrollLbl.text = String.format("⇅ Tốc độ cuộn chuột & thanh cuộn: %.2fx", sp)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -1092,19 +1620,19 @@ class ScreenActivity : AppCompatActivity() {
 
         // 3. Tốc độ Touchpad cảm ứng
         val tpSpeedLbl = TextView(this).apply {
-            text = String.format("👆 Tốc độ chuột cảm ứng Touchpad: %.1fx", canvasView.mouseSpeed)
+            text = String.format("👆 Tốc độ chuột cảm ứng Touchpad: %.1fx", prefs.mouseSpeed)
             textSize = 13.5f
             setPadding(0, dp(8f), 0, 0)
         }
         box.addView(tpSpeedLbl)
         box.addView(SeekBar(this).apply {
-            max = 31 // 0.5x .. 3.6x
-            progress = ((canvasView.mouseSpeed - 0.5f) * 10f).toInt().coerceIn(0, 31)
+            max = 31
+            progress = ((prefs.mouseSpeed - 0.5f) * 10f).toInt().coerceIn(0, 31)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val sp = 0.5f + p * 0.1f
-                    canvasView.mouseSpeed = sp
                     prefs.mouseSpeed = sp
+                    syncAllPanesPrefs()
                     tpSpeedLbl.text = String.format("👆 Tốc độ chuột cảm ứng Touchpad: %.1fx", sp)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -1112,11 +1640,20 @@ class ScreenActivity : AppCompatActivity() {
             })
         })
 
-        // Công tắc cô lập ngoại vi
         box.addView(Switch(this).apply {
-            text = "🔒 Cô lập chuột & bàn phím rời (khóa gọn trong PC, chặn ảnh hưởng máy tính bảng)"
-            isChecked = prefs.isolatePeripherals
+            text = "◫ Kéo chuột rời đi xuyên qua vạch chia sang máy thứ 2 (như 2 màn hình ghép cạnh)"
+            isChecked = prefs.edgeCrossMouse
             setPadding(0, dp(10f), 0, dp(6f))
+            setOnCheckedChangeListener { _, chk ->
+                prefs.edgeCrossMouse = chk
+                updatePaneDecorsAndIsolation()
+            }
+        })
+
+        box.addView(Switch(this).apply {
+            text = "🔒 Cô lập chuột & bàn phím rời (Ctrl+Alt+Esc mở khóa · Ctrl+Alt+Tab đổi máy)"
+            isChecked = prefs.isolatePeripherals
+            setPadding(0, dp(4f), 0, dp(6f))
             setOnCheckedChangeListener { _, chk ->
                 prefs.isolatePeripherals = chk
                 tempPointerUnlocked = false
@@ -1124,32 +1661,26 @@ class ScreenActivity : AppCompatActivity() {
             }
         })
 
-        // Gia tốc chuột gắn ngoài
         box.addView(Switch(this).apply {
             text = "Gia tốc thông minh cho chuột rời trên màn 4K"
             isChecked = prefs.hwMouseAccel
             setPadding(0, dp(4f), 0, dp(6f))
             setOnCheckedChangeListener { _, chk ->
                 prefs.hwMouseAccel = chk
-                canvasView.hwMouseAccel = chk
+                syncAllPanesPrefs()
             }
         })
 
-        // Thanh cuộn nổi trên màn hình
-        if (!viewOnly) {
-            box.addView(Switch(this).apply {
-                text = "Hiện cụm nút cuộn nổi (▲ ⇅ ▼ + chuột giữa) trên màn hình"
-                isChecked = prefs.showScrollPad
-                setPadding(0, dp(4f), 0, dp(6f))
-                setOnCheckedChangeListener { _, chk ->
-                    prefs.showScrollPad = chk
-                    scrollPad?.visibility = if (chk) View.VISIBLE else View.GONE
-                    if (::scrollChip.isInitialized) {
-                        scrollChip.text = if (chk) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt"
-                    }
-                }
-            })
-        }
+        box.addView(Switch(this).apply {
+            text = "Hiện cụm nút cuộn nổi (▲ ⇅ ▼ + chuột giữa)"
+            isChecked = prefs.showScrollPad
+            setPadding(0, dp(4f), 0, dp(6f))
+            setOnCheckedChangeListener { _, chk ->
+                prefs.showScrollPad = chk
+                scrollPad?.visibility = if (chk) View.VISIBLE else View.GONE
+                scrollChip.text = if (chk) "⇅ Cuộn: Bật" else "⇅ Cuộn: Tắt"
+            }
+        })
 
         box.addView(Switch(this).apply {
             text = "Tự bật bàn phím ảo khi chạm ô chữ (tự ẩn nếu đã gắn phím rời)"
@@ -1160,65 +1691,60 @@ class ScreenActivity : AppCompatActivity() {
 
         box.addView(Switch(this).apply {
             text = "Dùng màn hình cảm ứng như Touchpad laptop"
-            isChecked = canvasView.isTouchpad
+            isChecked = prefs.isTouchpad
             setPadding(0, dp(4f), 0, dp(10f))
             setOnCheckedChangeListener { _, chk ->
-                canvasView.isTouchpad = chk
                 prefs.isTouchpad = chk
+                syncAllPanesPrefs()
                 modeBtn.text = if (chk) "🖱 Touchpad" else "👆 Chạm"
             }
         })
 
         box.addView(TextView(this).apply {
-            text = "Chất lượng hình ảnh & tốc độ khung:"
+            text = "Chất lượng luồng hình ảnh (tự tối ưu độ phân giải khung nhìn màn 12.7\"):"
             textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
             setPadding(0, dp(4f), 0, dp(4f))
         })
 
         var dlg: AlertDialog? = null
-        val curPreset = prefs.presetIdx.coerceIn(0, PRESETS.lastIndex)
-        for (i in PRESETS.indices) {
-            val pr = PRESETS[i]
-            val btn = TextView(this).apply {
+        val presets = RemoteSessionPane.PRESETS
+        val curPreset = prefs.presetIdx.coerceIn(0, presets.lastIndex)
+        for (i in presets.indices) {
+            val pr = presets[i]
+            box.addView(TextView(this).apply {
                 text = (if (i == curPreset) "●  " else "○  ") + pr.label
                 textSize = 13.5f
                 setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
                 setOnClickListener {
                     prefs.presetIdx = i
-                    enqueueCmd(JSONObject().apply {
-                        put("t", "cfg")
-                        put("quality", pr.q)
-                        put("scale", pr.scale)
-                        put("fps", pr.fps)
-                    })
+                    for (p in panes) p.applyPreset(pr)
                     dlg?.dismiss()
                 }
-            }
-            box.addView(btn)
+            })
         }
 
         box.addView(TextView(this).apply {
-            text = "🔍 Đặt lại thu phóng 100% & làm mới hình"
+            text = "🔍 Đặt lại thu phóng 100% & làm mới tất cả khung hình"
             setTextColor(Color.parseColor("#1F6FEB"))
             textSize = 13.5f
             setPadding(dp(8f), dp(10f), dp(8f), dp(6f))
             setOnClickListener {
-                canvasView.resetZoom()
-                enqueueCmd(JSONObject().put("t", "refresh"))
+                for (p in panes) {
+                    p.canvasView.resetZoom()
+                    p.enqueueCmd(JSONObject().put("t", "refresh"))
+                }
                 dlg?.dismiss()
             }
         })
 
         dlg = AlertDialog.Builder(this)
-            .setTitle("Ngoại vi tốc độ cao, Cuộn & Hình ảnh")
+            .setTitle("Ngoại vi 1000Hz, Chia đôi 12.7\" & Luồng hình")
             .setView(scrollWrap)
             .setPositiveButton("Đóng", null)
             .setOnDismissListener {
-                if (controlOverlay.visibility != View.VISIBLE && prefs.isolatePeripherals && !tempPointerUnlocked) {
-                    canvasView.isolatePeripherals = true
-                    canvasView.requestFocus()
-                    canvasView.requestHwPointerLock()
-                }
+                updatePaneDecorsAndIsolation()
+                restorePointerLockIfNeeded()
                 enterImmersive()
             }
             .create()
@@ -1233,326 +1759,6 @@ class ScreenActivity : AppCompatActivity() {
         }
     }
 
-    private fun enqueueRaw(asciiJson: String) {
-        rawQueue.offer(asciiJson)
-        synchronized(sendWake) { sendWake.notify() }
-    }
-
-    private fun enqueueCmd(obj: JSONObject) {
-        if (!cmdQueue.offer(obj)) {
-            cmdQueue.poll()
-            cmdQueue.offer(obj)
-        }
-        synchronized(sendWake) { sendWake.notify() }
-    }
-
-    private fun startSenderThread() {
-        Thread({
-            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
-            val scratch = ByteArray(256)
-            while (alive.get()) {
-                val c = client
-                if (c?.sock == null) {
-                    synchronized(sendWake) {
-                        try { sendWake.wait(60) } catch (_: InterruptedException) {}
-                    }
-                    continue
-                }
-                var sentAny = false
-                try {
-                    // 1. Đẩy toàn bộ phím cơ & nút bấm chuột độ trễ 0ms (Zero-GC)
-                    while (true) {
-                        val raw = rawQueue.poll() ?: break
-                        LanLinkProto.sendRawJson(c.out, raw, scratch)
-                        sentAny = true
-                    }
-                    // 2. Đẩy các lệnh JSON phức tạp (gõ chữ tiếng Việt, cấu hình, ping)
-                    while (true) {
-                        val cmd = cmdQueue.poll() ?: break
-                        LanLinkProto.sendMsg(c.out, cmd)
-                        sentAny = true
-                    }
-                    // 3. Gộp và đẩy tọa độ chuột mới nhất (không trễ đuôi dù chuột polling 1000Hz)
-                    val mv = pendingMovePacked.getAndSet(NO_MOVE)
-                    if (mv != NO_MOVE) {
-                        LanLinkProto.sendRawJson(
-                            c.out,
-                            "{\"t\":\"mm\",\"x\":${unpackX(mv)},\"y\":${unpackY(mv)}}",
-                            scratch
-                        )
-                        sentAny = true
-                    }
-                    // 4. Gộp xung con lăn dọc & ngang cực mượt
-                    val wv = pendingWheelV.getAndSet(0)
-                    if (wv != 0) {
-                        LanLinkProto.sendRawJson(c.out, "{\"t\":\"wh\",\"d\":$wv}", scratch)
-                        sentAny = true
-                    }
-                    val wh = pendingWheelH.getAndSet(0)
-                    if (wh != 0) {
-                        LanLinkProto.sendRawJson(c.out, "{\"t\":\"wh\",\"d\":$wh,\"h\":1}", scratch)
-                        sentAny = true
-                    }
-                } catch (_: Exception) {
-                    c.close()
-                }
-                if (!sentAny) {
-                    synchronized(sendWake) {
-                        if (rawQueue.isEmpty() &&
-                            cmdQueue.isEmpty() &&
-                            pendingMovePacked.get() == NO_MOVE &&
-                            pendingWheelV.get() == 0 &&
-                            pendingWheelH.get() == 0
-                        ) {
-                            try { sendWake.wait(40) } catch (_: InterruptedException) {}
-                        }
-                    }
-                }
-            }
-        }, "LanLink-InputSender").apply {
-            priority = Thread.MAX_PRIORITY
-            isDaemon = true
-            start()
-        }
-    }
-
-    private class DecodeSlot {
-        val tempBuf = ByteArray(64 * 1024)
-        var reusableBmp: Bitmap? = null
-        val opts = BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = true
-            inTempStorage = tempBuf
-        }
-
-        fun decode(raw: ByteArray, offset: Int, length: Int): Bitmap? {
-            opts.inBitmap = reusableBmp
-            return try {
-                val b = BitmapFactory.decodeByteArray(raw, offset, length, opts)
-                if (b != null && (reusableBmp == null || b.allocationByteCount >= (reusableBmp?.allocationByteCount ?: 0))) {
-                    reusableBmp = b
-                }
-                b
-            } catch (_: IllegalArgumentException) {
-                opts.inBitmap = null
-                val b = BitmapFactory.decodeByteArray(raw, offset, length, opts)
-                if (b != null) reusableBmp = b
-                b
-            }
-        }
-    }
-
-    private val sliceSlots = Array(24) { DecodeSlot() }
-
-    private fun startStreamThread() {
-        Thread({
-            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
-            val hdr8 = ByteArray(8)
-            val hdrJsonBuf = ByteArray(16 * 1024)
-            var payloadBuf = ByteArray(6 * 1024 * 1024)
-            var frontBmp: Bitmap? = null
-            var backBmp: Bitmap? = null
-            var backCanvas: Canvas? = null
-            val dstRect = Rect()
-            val isLanTarget = !LanLinkProto.isRelayHost(host)
-
-            while (alive.get()) {
-                var c: LanClient? = null
-                try {
-                    setDotConnected(false)
-                    val pr = PRESETS[prefs.presetIdx.coerceIn(0, PRESETS.lastIndex)]
-                    c = LanClient(
-                        host = host,
-                        port = port,
-                        password = password,
-                        myName = prefs.myName,
-                        relayAddr = prefs.relayAddr,
-                        relayKey = prefs.relayKey
-                    ).connect(if (isLanTarget) 2800 else 6500)
-
-                    val req = JSONObject().apply {
-                        put("op", "screen")
-                        put("quality", pr.q)
-                        put("scale", pr.scale)
-                        put("fps", pr.fps)
-                        put("view_only", viewOnly)
-                        put("clip_auto", false)
-                    }
-                    LanLinkProto.sendMsg(c.out, req)
-                    val okResp = LanLinkProto.recvMsg(c.inp, hdr8, null, hdrJsonBuf).header
-                    if (!okResp.optBoolean("ok")) {
-                        val err = okResp.optString("err", "Máy tính từ chối phiên màn hình")
-                        mainHandler.post {
-                            Toast.makeText(this, err, Toast.LENGTH_LONG).show()
-                            finish()
-                        }
-                        return@Thread
-                    }
-
-                    client = c
-                    setDotConnected(true)
-                    mainHandler.post {
-                        if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE) {
-                            canvasView.isolatePeripherals = true
-                            canvasView.requestFocus()
-                            canvasView.requestHwPointerLock()
-                        }
-                    }
-
-                    var frames = 0
-                    var bytesAcc = 0L
-                    var statT0 = System.currentTimeMillis()
-                    var lastPing = 0L
-                    var rttMs = -1
-
-                    while (alive.get()) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastPing > 2000L) {
-                            lastPing = now
-                            enqueueCmd(JSONObject().put("t", "ping").put("ts", now / 1000.0))
-                        }
-
-                        val msg = LanLinkProto.recvMsg(c.inp, hdr8, payloadBuf, hdrJsonBuf)
-                        if (msg.payload.size > payloadBuf.size) {
-                            payloadBuf = msg.payload
-                        }
-                        val h = msg.header
-                        when (h.optString("t")) {
-                            "pong" -> {
-                                val ts = h.optDouble("ts", 0.0)
-                                if (ts > 0.0) {
-                                    rttMs = ((System.currentTimeMillis() / 1000.0 - ts) * 1000.0).toInt().coerceAtLeast(1)
-                                }
-                            }
-                            "ime" -> {
-                                val wantShow = h.optBoolean("show", false)
-                                if (prefs.autoIme && !viewOnly) {
-                                    // Khi đã gắn bàn phím vật lý vào máy tính bảng: KHÔNG tự bung bàn phím ảo che màn hình!
-                                    if (wantShow && !hasPhysicalKeyboardAttached()) {
-                                        manualKeyboardPinned = false
-                                        showSoftKeyboard(true)
-                                    } else if (!wantShow && !manualKeyboardPinned && softKeyboardVisible) {
-                                        showSoftKeyboard(false)
-                                    }
-                                }
-                            }
-                            "p" -> {
-                                val sw = h.optInt("sw", 1920)
-                                val sh = h.optInt("sh", 1080)
-                                val w = h.optInt("W", sw)
-                                val hPx = h.optInt("H", sh)
-                                val curArr = h.optJSONArray("cur")
-                                val srvCx = if (curArr != null && curArr.length() >= 2) curArr.optInt(0) else null
-                                val srvCy = if (curArr != null && curArr.length() >= 2) curArr.optInt(1) else null
-                                val srvCt = h.optString("ct", "a")
-                                val srvMb = h.optInt("mb", 0)
-                                val srvKb = h.optString("kb", "")
-
-                                val rects = h.optJSONArray("r")
-                                if (rects != null && rects.length() > 0) {
-                                    if (frontBmp == null || frontBmp.width != w || frontBmp.height != hPx) {
-                                        frontBmp?.recycle()
-                                        backBmp?.recycle()
-                                        frontBmp = Bitmap.createBitmap(w, hPx, Bitmap.Config.ARGB_8888)
-                                        backBmp = Bitmap.createBitmap(w, hPx, Bitmap.Config.ARGB_8888)
-                                        backCanvas = Canvas(backBmp!!)
-                                    } else {
-                                        // Chép nền trước sang bộ đệm sau để UI 120Hz đọc frontBmp không bao giờ bị xé hình (Zero-Tearing)
-                                        backCanvas!!.drawBitmap(frontBmp!!, 0f, 0f, null)
-                                    }
-                                    val count = rects.length()
-                                    val raw = msg.payload
-                                    if (count == 1) {
-                                        val r = rects.getJSONArray(0)
-                                        val len = r.getInt(4)
-                                        val patch = sliceSlots[0].decode(raw, 0, len)
-                                        if (patch != null) {
-                                            dstRect.set(r.getInt(0), r.getInt(1), r.getInt(2), r.getInt(3))
-                                            backCanvas!!.drawBitmap(patch, null, dstRect, null)
-                                        }
-                                    } else {
-                                        val tasks = ArrayList<Callable<Pair<IntArray, Bitmap?>>>(count)
-                                        var pos = 0
-                                        for (i in 0 until count) {
-                                            val r = rects.getJSONArray(i)
-                                            val x0 = r.getInt(0)
-                                            val y0 = r.getInt(1)
-                                            val x1 = r.getInt(2)
-                                            val y1 = r.getInt(3)
-                                            val len = r.getInt(4)
-                                            val sliceOff = pos
-                                            val slotIdx = i % sliceSlots.size
-                                            pos += len
-                                            tasks.add(Callable {
-                                                val b = sliceSlots[slotIdx].decode(raw, sliceOff, len)
-                                                Pair(intArrayOf(x0, y0, x1, y1), b)
-                                            })
-                                        }
-                                        val futures = decodePool.invokeAll(tasks)
-                                        for (f in futures) {
-                                            val (coords, patch) = f.get()
-                                            if (patch != null) {
-                                                dstRect.set(coords[0], coords[1], coords[2], coords[3])
-                                                backCanvas!!.drawBitmap(patch, null, dstRect, null)
-                                            }
-                                        }
-                                    }
-                                    // Đảo buffer nguyên tử (Swap front <-> back)
-                                    val tmp = frontBmp
-                                    frontBmp = backBmp
-                                    backBmp = tmp
-                                    backCanvas = Canvas(backBmp!!)
-                                    frames++
-                                    bytesAcc += msg.payloadLen
-                                }
-                                if (frontBmp != null) {
-                                    canvasView.updateFrame(frontBmp!!, sw, sh, srvCx, srvCy, srvCt, srvMb, srvKb)
-                                }
-
-                                val dt = System.currentTimeMillis() - statT0
-                                if (dt >= 1000L) {
-                                    val fpsVal = (frames * 1000f / dt).toInt()
-                                    val bps = bytesAcc * 1000L / dt
-                                    val pingStr = if (rttMs >= 0) "${rttMs}ms" else "…"
-                                    val lockTag = if (canvasView.pointerCaptured) " · 🔒1000Hz" else ""
-                                    val txt = "${fpsVal}fps · ${LanLinkProto.fmtSize(bps)}/s · $pingStr$lockTag"
-                                    frames = 0
-                                    bytesAcc = 0L
-                                    statT0 = System.currentTimeMillis()
-                                    mainHandler.post {
-                                        if (controlOverlay.visibility == View.VISIBLE) {
-                                            statsTxt.text = txt
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (ae: AuthException) {
-                    setDotConnected(false)
-                    mainHandler.post {
-                        Toast.makeText(this, ae.message ?: "Sai mật khẩu", Toast.LENGTH_LONG).show()
-                        finish()
-                    }
-                    return@Thread
-                } catch (_: Exception) {
-                    setDotConnected(false)
-                } finally {
-                    hwPressedVks.clear()
-                    client = null
-                    c?.close()
-                }
-                if (alive.get()) {
-                    try { Thread.sleep(if (isLanTarget) 350L else 900L) } catch (_: InterruptedException) {}
-                }
-            }
-        }, "LanLink-StreamReceiver").apply {
-            priority = Thread.MAX_PRIORITY
-            isDaemon = true
-            start()
-        }
-    }
-
     private fun enterImmersive() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val ctrl = WindowInsetsControllerCompat(window, window.decorView)
@@ -1564,13 +1770,10 @@ class ScreenActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             enterImmersive()
-            if (prefs.isolatePeripherals && !tempPointerUnlocked && controlOverlay.visibility != View.VISIBLE && !softKeyboardVisible) {
-                canvasView.isolatePeripherals = true
-                canvasView.requestFocus()
-                canvasView.requestHwPointerLock()
-            }
+            updatePaneDecorsAndIsolation()
+            restorePointerLockIfNeeded()
         } else {
-            releaseHwKeysOnly()
+            for (p in panes) p.releaseHwKeysOnly()
         }
     }
 
@@ -1580,12 +1783,10 @@ class ScreenActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        alive.set(false)
-        canvasView.releaseHwPointerLock()
-        synchronized(sendWake) { sendWake.notifyAll() }
-        client?.close()
-        decodePool.shutdownNow()
-        try { decodePool.awaitTermination(200, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+        for (p in panes) {
+            p.stop()
+        }
+        panes.clear()
         super.onDestroy()
     }
 }

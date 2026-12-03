@@ -59,12 +59,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.2-turbo
-          name: "LAN Link 2.2 Turbo (1Gbps · 1000Hz Chuột & Phím Rời)"
+          name: "LAN Link 2.2 Turbo (Chia đôi 2 máy 12.7\" · 144Hz · Zero-GC)"
           body: |
-            ### LAN Link 2.2 Turbo v26 · Tự Học Tuyến Nhanh & Zero-GC Chạy Dài Hạn
-            - **Càng dùng càng nhanh (`0ms` Instant-Connect + Unicast Route Cache)**: Tự nhớ IP/MAC thiết bị đã kết nối, bắn thẳng gói Unicast `< 3ms`, chạm vào thẳng màn điều khiển `0ms` không qua bước nháp, nhấp đúp `.apk` lần 2 bay thẳng `0.02s`.
-            - **Dùng cả ngày không giật (`Zero-GC inBitmap` + Bộ đệm đôi chống xé hình)**: Tái sử dụng trực tiếp vùng nhớ ảnh 4K trên tất cả nhân giải mã, hàng đợi khung hình tự hồi phục độ trễ 0ms trên PC, tự ngủ `0% CPU` khi không mở xem hình.
-            - **Điều khiển 2 chiều PC ↔ Máy tính bảng, Nút cuộn nổi (`▲ ⇅ ▼`), Cô lập ngoại vi 1000Hz & Cài thẳng `.apk` từ PC**.
+            ### LAN Link 2.2 Turbo v27 · Chia Đôi 2 Máy Màn 12.7" (144Hz) & Tối Ưu Luồng Tải 0ms
+            - **Điều khiển 2 máy cùng lúc trên màn 12.7" (`Trái | Phải` & `Trên / Dưới`)**: Kéo vạch chia tỉ lệ tự do `25%..75%` (nhấp đúp về `50:50`), chạm bên nào điều khiển ngay bên đó, kéo chuột rời `1000Hz` đi xuyên qua vạch chia sang máy thứ 2 như 2 màn hình ghép cạnh (`Ctrl+Alt+Tab` chuyển nhanh KVM).
+            - **Tối ưu luồng tải siêu mượt (`<15ms` Khung đầu + Bất đồng bộ 3 luồng)**: Tách rời `NetReader` và `FrameCompositor`, bộ đệm đôi `Delta-Tracked` chỉ chép đúng vùng thay đổi thay vì toàn khung 4K, mở khóa tần số quét `144Hz` trên máy tính bảng.
+            - **Tự khớp độ phân giải khung nhìn & Giữ ấm DXGI trên PC**: Không còn trễ khởi tạo khi mở hoặc chuyển chế độ chia đôi.
           files: LanLink-2.2-Turbo.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

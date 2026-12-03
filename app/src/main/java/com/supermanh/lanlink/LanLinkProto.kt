@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.EOFException
 import java.io.File
@@ -391,8 +392,8 @@ class LanClient(
         try {
             s.soTimeout = 15000
             LanLinkProto.tuneSocket(s)
-            inp = s.getInputStream()
-            out = s.getOutputStream()
+            inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
+            out = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
             val hello = LanLinkProto.recvMsg(inp).header
             if (hello.optString("app") != "lanlink") {
                 throw IllegalStateException("Không phải máy chạy LAN Link")
@@ -592,6 +593,30 @@ class AppPrefs(ctx: Context) {
     var presetIdx: Int
         get() = sp.getInt("preset_idx", 0) // 0 = Siêu nét 1Gbps 60fps
         set(v) = sp.edit().putInt("preset_idx", v).apply()
+
+    // Tùy chọn chia đôi 2 máy cùng lúc tối ưu cho màn hình lớn 12.7"
+    var splitVertical: Boolean
+        get() = sp.getBoolean("split_vertical", false) // false = Trái | Phải, true = Trên / Dưới
+        set(v) = sp.edit().putBoolean("split_vertical", v).apply()
+
+    var splitRatio: Float
+        get() = sp.getFloat("split_ratio", 0.5f).coerceIn(0.25f, 0.75f)
+        set(v) = sp.edit().putFloat("split_ratio", v.coerceIn(0.25f, 0.75f)).apply()
+
+    var edgeCrossMouse: Boolean
+        get() = sp.getBoolean("edge_cross_mouse", true)
+        set(v) = sp.edit().putBoolean("edge_cross_mouse", v).apply()
+
+    fun setLastDualPair(host1: String, host2: String) {
+        if (host1.isBlank() || host2.isBlank() || host1 == host2) return
+        sp.edit().putString("last_dual_h1", host1).putString("last_dual_h2", host2).apply()
+    }
+
+    fun getLastDualPair(): Pair<String, String>? {
+        val h1 = sp.getString("last_dual_h1", "") ?: ""
+        val h2 = sp.getString("last_dual_h2", "") ?: ""
+        return if (h1.isNotBlank() && h2.isNotBlank() && h1 != h2) Pair(h1, h2) else null
+    }
 
     fun getHosts(): MutableMap<String, SavedHost> {
         val map = LinkedHashMap<String, SavedHost>()

@@ -24,9 +24,9 @@ import kotlin.math.hypot
 import kotlin.math.min
 
 /**
- * Khung hiển thị màn hình máy tính 60 FPS phần cứng +
- *  - Chế độ cô lập chuột gắn ngoài (Pointer Capture 1000Hz: khóa gọn trong app, chặn chuột phải thoát app, hỗ trợ đủ 5 nút + con lăn)
- *  - Chế độ Cảm ứng trực tiếp & Touchpad có gia tốc mượt cho màn 4K.
+ * Khung hiển thị màn hình máy tính 60–144Hz phần cứng Zero-GC +
+ *  - Chế độ cô lập chuột gắn ngoài (Pointer Capture 1000Hz + kéo chuột xuyên vạch chia sang máy thứ 2)
+ *  - Chế độ Cảm ứng trực tiếp & Touchpad gia tốc mượt cho màn 12.7" độ phân giải cao.
  */
 class RemoteCanvasView @JvmOverloads constructor(
     context: Context,
@@ -41,6 +41,23 @@ class RemoteCanvasView @JvmOverloads constructor(
     var scrollSpeed: Float = 1.25f
     var isolatePeripherals: Boolean = true
 
+    // Hỗ trợ chế độ Chia đôi 2 máy trên màn 12.7"
+    var isActiveSession: Boolean = true
+    var showActiveBorder: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
+        }
+    // 0 = tắt, +1 = máy kia nằm bên Phải (hoặc Dưới), -1 = máy kia nằm bên Trái (hoặc Trên)
+    var edgeCrossNeighborDir: Int = 0
+    var edgeCrossVertical: Boolean = false
+
+    var onActivated: (() -> Unit)? = null
+    var onEdgeCross: ((Float) -> Unit)? = null
+    var onViewportChanged: ((Int, Int, Float) -> Unit)? = null
+
     var onMouseMove: ((Int, Int) -> Unit)? = null
     // (btn, down, x, y, fromHwMouse)
     var onMouseBtn: ((String, Boolean, Int?, Int?, Boolean) -> Unit)? = null
@@ -49,8 +66,13 @@ class RemoteCanvasView @JvmOverloads constructor(
 
     private var frameBmp: Bitmap? = null
     private val bmpLock = Any()
-    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val drawMatrix = Matrix()
+
+    @Volatile
+    var statusTitle: String = "⚡ Đang kết nối..."
+    @Volatile
+    var statusSub: String = ""
 
     var remoteSw: Int = 1920
     var remoteSh: Int = 1080
@@ -71,18 +93,22 @@ class RemoteCanvasView @JvmOverloads constructor(
     private var hwBtnMask: Int = 0
     private var vWheelRem: Float = 0f
     private var hWheelRem: Float = 0f
+    private var edgePushAcc: Float = 0f
 
     // Zoom & pan
     private var zoom = 1.0f
     private var panX = 0f
     private var panY = 0f
 
-    // Vẽ con trỏ PC sắc nét 120Hz (hỗ trợ mũi tên, con trỏ chữ I, vòng sáng Click & HUD bàn phím PC)
+    // Toàn bộ Paint & Path được cấp phát sẵn 1 lần (Zero-GC 144Hz, không dùng setShadowLayer gây fallback CPU)
     private val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    private val cursorShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(145, 0, 0, 0)
+        style = Paint.Style.FILL
+    }
     private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.FILL
-        setShadowLayer(3.5f * density, 1f * density, 1.5f * density, Color.argb(175, 0, 0, 0))
     }
     private val cursorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(12, 16, 24)
@@ -90,10 +116,20 @@ class RemoteCanvasView @JvmOverloads constructor(
         strokeWidth = 2.0f * density
         strokeJoin = Paint.Join.ROUND
     }
+    private val innerIPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * density
+    }
     private val clickRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFD600")
         style = Paint.Style.STROKE
         strokeWidth = 2.4f * density
+    }
+    private val activeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f * density
     }
     private val hudBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(210, 15, 23, 42)
@@ -106,14 +142,34 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
     private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 12.5f * density
+        textSize = 12.0f * density
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
+    private val statusTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E2E8F0")
+        textSize = 14.5f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val statusSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#94A3B8")
+        textSize = 12.0f * density
+        textAlign = Paint.Align.CENTER
+    }
     private val hudRect = RectF()
+    private val borderRect = RectF()
     private val cursorPath = Path()
+    private val shadowPath = Path()
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val viewportNotifyRunnable = Runnable {
+        if (width > 0 && height > 0) {
+            val effW = (width * zoom).toInt().coerceAtLeast(320)
+            val effH = (height * zoom).toInt().coerceAtLeast(240)
+            onViewportChanged?.invoke(effW, effH, zoom)
+        }
+    }
 
     // Gesture states (chạm ngón tay)
     private var multiTouch = false
@@ -145,11 +201,31 @@ class RemoteCanvasView @JvmOverloads constructor(
         }
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
+            scheduleViewportNotify(60L)
+        }
+    }
+
+    private fun scheduleViewportNotify(delayMs: Long) {
+        mainHandler.removeCallbacks(viewportNotifyRunnable)
+        mainHandler.postDelayed(viewportNotifyRunnable, delayMs)
+    }
+
+    fun setStatusOverlay(title: String, sub: String = "") {
+        statusTitle = title
+        statusSub = sub
+        postInvalidateOnAnimation()
+    }
+
+    fun hasRenderedFrame(): Boolean = synchronized(bmpLock) { frameBmp != null }
+
     fun requestHwPointerLock() {
-        if (!isolatePeripherals || viewOnly) return
+        if (!isActiveSession || !isolatePeripherals || viewOnly) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             post {
-                if (hasWindowFocus() && isolatePeripherals && !viewOnly) {
+                if (hasWindowFocus() && isActiveSession && isolatePeripherals && !viewOnly) {
                     requestFocus()
                     try { requestPointerCapture() } catch (_: Exception) {}
                 }
@@ -162,22 +238,38 @@ class RemoteCanvasView @JvmOverloads constructor(
             try { releasePointerCapture() } catch (_: Exception) {}
         }
         pointerCaptured = false
+        edgePushAcc = 0f
     }
 
     override fun onPointerCaptureChange(hasCapture: Boolean) {
         super.onPointerCaptureChange(hasCapture)
         pointerCaptured = hasCapture
+        edgePushAcc = 0f
         if (!hasCapture && hwBtnMask != 0) {
             syncHwButtons(0)
         }
-        invalidate()
+        postInvalidateOnAnimation()
     }
 
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (hasWindowFocus && isolatePeripherals && !viewOnly) {
-            requestHwPointerLock()
+    /**
+     * Nhận con trỏ chuột bay xuyên từ máy bên cạnh sang đúng vị trí mép tương ứng.
+     */
+    fun placeCursorFromEdgeCross(entryEdgeDir: Int, vertical: Boolean, normPos: Float) {
+        val clamped = normPos.coerceIn(0.02f, 0.98f)
+        if (!vertical) {
+            curX = if (entryEdgeDir < 0) 6f else (remoteSw - 7).coerceAtLeast(0).toFloat()
+            curY = clamped * (remoteSh - 1).coerceAtLeast(1)
+        } else {
+            curX = clamped * (remoteSw - 1).coerceAtLeast(1)
+            curY = if (entryEdgeDir < 0) 6f else (remoteSh - 7).coerceAtLeast(0).toFloat()
         }
+        cursorInitialized = true
+        hwMouseSeen = true
+        edgePushAcc = 0f
+        lastLocalInputMs = System.currentTimeMillis()
+        autoPanFollowCursor()
+        onMouseMove?.invoke(curX.toInt(), curY.toInt())
+        postInvalidateOnAnimation()
     }
 
     private fun syncHwButtons(newMask: Int) {
@@ -197,7 +289,6 @@ class RemoteCanvasView @JvmOverloads constructor(
         chk(MotionEvent.BUTTON_PRIMARY, "l")
         chk(MotionEvent.BUTTON_SECONDARY, "r")
         chk(MotionEvent.BUTTON_TERTIARY, "m")
-        // Nút hông chuột Back / Forward (hỗ trợ cả mã chuột chuẩn lẫn bút/chuột Bluetooth)
         val backBits = MotionEvent.BUTTON_BACK or MotionEvent.BUTTON_STYLUS_PRIMARY
         if ((diff and backBits) != 0) {
             onMouseBtn?.invoke("x1", (newMask and backBits) != 0, x, y, true)
@@ -230,7 +321,7 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
 
     /**
-     * Xử lý chuột vật lý ở chế độ Pointer Capture (1000Hz Raw Relative Delta - cô lập 100% khỏi máy tính bảng).
+     * Xử lý chuột vật lý ở chế độ Pointer Capture (1000Hz Raw Relative Delta + đi xuyên mép chia đôi 2 máy).
      */
     private fun handleCapturedMouse(ev: MotionEvent): Boolean {
         if (viewOnly) return true
@@ -252,8 +343,57 @@ class RemoteCanvasView @JvmOverloads constructor(
                     val mag = hypot(dx, dy)
                     val accel = if (hwMouseAccel) (1.0f + 0.18f * min(mag / 12f, 2.5f)) else 1.0f
                     val gain = hwMouseSpeed * screenScale * accel
-                    curX = (curX + dx * gain).coerceIn(0f, (remoteSw - 1).toFloat())
-                    curY = (curY + dy * gain).coerceIn(0f, (remoteSh - 1).toFloat())
+                    val rawNextX = curX + dx * gain
+                    val rawNextY = curY + dy * gain
+
+                    // Kiểm tra kéo chuột rời đi xuyên qua vạch chia sang máy thứ 2 (khi không nhấn giữ nút kéo cửa sổ)
+                    val neighborDir = edgeCrossNeighborDir
+                    if (neighborDir != 0 && hwBtnMask == 0 && zoom <= 1.05f && onEdgeCross != null) {
+                        if (!edgeCrossVertical) {
+                            if (neighborDir > 0 && rawNextX > remoteSw - 1) {
+                                edgePushAcc += (rawNextX - (remoteSw - 1))
+                                if (edgePushAcc >= 16f) {
+                                    edgePushAcc = 0f
+                                    val normY = (curY / (remoteSh - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onEdgeCross?.invoke(normY)
+                                    return true
+                                }
+                            } else if (neighborDir < 0 && rawNextX < 0f) {
+                                edgePushAcc += -rawNextX
+                                if (edgePushAcc >= 16f) {
+                                    edgePushAcc = 0f
+                                    val normY = (curY / (remoteSh - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onEdgeCross?.invoke(normY)
+                                    return true
+                                }
+                            } else {
+                                edgePushAcc = 0f
+                            }
+                        } else {
+                            if (neighborDir > 0 && rawNextY > remoteSh - 1) {
+                                edgePushAcc += (rawNextY - (remoteSh - 1))
+                                if (edgePushAcc >= 16f) {
+                                    edgePushAcc = 0f
+                                    val normX = (curX / (remoteSw - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onEdgeCross?.invoke(normX)
+                                    return true
+                                }
+                            } else if (neighborDir < 0 && rawNextY < 0f) {
+                                edgePushAcc += -rawNextY
+                                if (edgePushAcc >= 16f) {
+                                    edgePushAcc = 0f
+                                    val normX = (curX / (remoteSw - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onEdgeCross?.invoke(normX)
+                                    return true
+                                }
+                            } else {
+                                edgePushAcc = 0f
+                            }
+                        }
+                    }
+
+                    curX = rawNextX.coerceIn(0f, (remoteSw - 1).toFloat())
+                    curY = rawNextY.coerceIn(0f, (remoteSh - 1).toFloat())
                     autoPanFollowCursor()
                     onMouseMove?.invoke(curX.toInt(), curY.toInt())
                     postInvalidateOnAnimation()
@@ -272,7 +412,7 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
 
     /**
-     * Dự phòng khi tạm mở khóa Pointer Capture (vd đang mở thanh công cụ): vẫn bắt cuộn chuột, di chuột & chặn chuột phải thoát app.
+     * Dự phòng khi tạm mở khóa Pointer Capture (vd đang mở thanh công cụ hoặc di chuột tự do trên 2 khung).
      */
     override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
         val isMouse = (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
@@ -281,10 +421,12 @@ class RemoteCanvasView @JvmOverloads constructor(
             hwMouseSeen = true
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
+                    onActivated?.invoke()
                     handleMouseScroll(ev)
                     return true
                 }
                 MotionEvent.ACTION_HOVER_MOVE -> {
+                    onActivated?.invoke()
                     val (rx, ry) = viewToRemote(ev.x, ev.y)
                     curX = rx.toFloat()
                     curY = ry.toFloat()
@@ -293,6 +435,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                     return true
                 }
                 MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    onActivated?.invoke()
                     val (rx, ry) = viewToRemote(ev.x, ev.y)
                     curX = rx.toFloat()
                     curY = ry.toFloat()
@@ -342,7 +485,8 @@ class RemoteCanvasView @JvmOverloads constructor(
                 panX = fx - (fx - panX) * ratio
                 panY = fy - (fy - panY) * ratio
                 clampPan()
-                invalidate()
+                postInvalidateOnAnimation()
+                scheduleViewportNotify(180L)
             }
             return true
         }
@@ -373,7 +517,6 @@ class RemoteCanvasView @JvmOverloads constructor(
             val srvMoved = (srvCurX != lastSrvCurX || srvCurY != lastSrvCurY)
             lastSrvCurX = srvCurX
             lastSrvCurY = srvCurY
-            // Đồng bộ tức thì khi người dùng cầm chuột cắm trực tiếp ở PC di chuyển
             if (srvMoved && (System.currentTimeMillis() - lastLocalInputMs) > 120L) {
                 curX = srvCurX.toFloat()
                 curY = srvCurY.toFloat()
@@ -388,20 +531,50 @@ class RemoteCanvasView @JvmOverloads constructor(
         postInvalidateOnAnimation()
     }
 
+    fun updateRemoteStateOnly(
+        sw: Int,
+        sh: Int,
+        srvCurX: Int?,
+        srvCurY: Int?,
+        curType: String = "a",
+        mouseMask: Int = 0,
+        keyBadge: String = ""
+    ) {
+        remoteSw = sw.coerceAtLeast(1)
+        remoteSh = sh.coerceAtLeast(1)
+        srvCursorType = curType
+        srvMouseMask = mouseMask
+        srvKeyBadge = keyBadge
+        if (srvCurX != null && srvCurY != null) {
+            val srvMoved = (srvCurX != lastSrvCurX || srvCurY != lastSrvCurY)
+            lastSrvCurX = srvCurX
+            lastSrvCurY = srvCurY
+            if (srvMoved && (System.currentTimeMillis() - lastLocalInputMs) > 120L) {
+                curX = srvCurX.toFloat()
+                curY = srvCurY.toFloat()
+            } else if (!isTouchpad && !pointerCaptured && !hwMouseSeen) {
+                curX = srvCurX.toFloat()
+                curY = srvCurY.toFloat()
+            }
+        }
+        postInvalidateOnAnimation()
+    }
+
     fun currentCursor(): Pair<Int, Int> = Pair(curX.toInt(), curY.toInt())
 
     fun resetZoom() {
         zoom = 1.0f
         panX = 0f
         panY = 0f
-        invalidate()
+        postInvalidateOnAnimation()
+        scheduleViewportNotify(80L)
     }
 
-    private fun baseFit(): FloatArray {
+    private fun baseFit(bmpW: Int? = null, bmpH: Int? = null): FloatArray {
         val vw = width.toFloat().coerceAtLeast(1f)
         val vh = height.toFloat().coerceAtLeast(1f)
-        val bw = (frameBmp?.width ?: remoteSw).toFloat().coerceAtLeast(1f)
-        val bh = (frameBmp?.height ?: remoteSh).toFloat().coerceAtLeast(1f)
+        val bw = (bmpW ?: frameBmp?.width ?: remoteSw).toFloat().coerceAtLeast(1f)
+        val bh = (bmpH ?: frameBmp?.height ?: remoteSh).toFloat().coerceAtLeast(1f)
         val s = min(vw / bw, vh / bh)
         val dw = bw * s
         val dh = bh * s
@@ -451,11 +624,13 @@ class RemoteCanvasView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(Color.rgb(10, 10, 12))
+        canvas.drawColor(Color.rgb(10, 12, 16))
+        var hasBmp = false
         synchronized(bmpLock) {
             val bmp = frameBmp
             if (bmp != null && !bmp.isRecycled) {
-                val f = baseFit()
+                hasBmp = true
+                val f = baseFit(bmp.width, bmp.height)
                 val s = f[0] * zoom
                 val ox = f[1] * zoom + panX
                 val oy = f[2] * zoom + panY
@@ -465,32 +640,36 @@ class RemoteCanvasView @JvmOverloads constructor(
                 canvas.drawBitmap(bmp, drawMatrix, bmpPaint)
             }
         }
-        // Luôn hiển thị rõ nét con trỏ chuột PC (kể cả khi dùng chuột cắm ở PC, không gắn vào MTB)
-        if (cursorInitialized && srvCursorType != "hide") {
+
+        if (!hasBmp && statusTitle.isNotEmpty()) {
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            canvas.drawText(statusTitle, cx, cy - 6f * density, statusTitlePaint)
+            if (statusSub.isNotEmpty()) {
+                canvas.drawText(statusSub, cx, cy + 16f * density, statusSubPaint)
+            }
+        }
+
+        // Con trỏ chuột PC sắc nét GPU Zero-GC 144Hz
+        if (hasBmp && cursorInitialized && srvCursorType != "hide") {
             val (vx, vy) = remoteToView(curX, curY)
             val anyBtn = hwBtnMask or srvMouseMask
             if (anyBtn != 0) {
                 clickRingPaint.color = if ((anyBtn and 1) != 0) Color.parseColor("#FFD600") else Color.parseColor("#00E5FF")
                 canvas.drawCircle(vx, vy, 12f * density, clickRingPaint)
             }
-            val sz = 6.2f * density
-            cursorPath.reset()
+            val sz = 6.0f * density
             if (srvCursorType == "t") {
-                // Con trỏ chữ I rõ nét khi đặt ở ô nhập văn bản trên PC
                 val halfH = sz * 1.6f
                 val barW = sz * 0.65f
                 canvas.drawLine(vx - barW, vy - halfH, vx + barW, vy - halfH, cursorStroke)
                 canvas.drawLine(vx - barW, vy + halfH, vx + barW, vy + halfH, cursorStroke)
                 canvas.drawLine(vx, vy - halfH, vx, vy + halfH, cursorStroke)
-                val innerI = Paint(cursorFill).apply {
-                    style = Paint.Style.STROKE
-                    strokeWidth = 1.4f * density
-                }
-                canvas.drawLine(vx - barW, vy - halfH, vx + barW, vy - halfH, innerI)
-                canvas.drawLine(vx - barW, vy + halfH, vx + barW, vy + halfH, innerI)
-                canvas.drawLine(vx, vy - halfH, vx, vy + halfH, innerI)
+                canvas.drawLine(vx - barW, vy - halfH, vx + barW, vy - halfH, innerIPaint)
+                canvas.drawLine(vx - barW, vy + halfH, vx + barW, vy + halfH, innerIPaint)
+                canvas.drawLine(vx, vy - halfH, vx, vy + halfH, innerIPaint)
             } else {
-                // Mũi tên chuẩn sắc nét độ tương phản cao
+                cursorPath.reset()
                 cursorPath.moveTo(vx, vy)
                 cursorPath.lineTo(vx, vy + sz * 3.15f)
                 cursorPath.lineTo(vx + sz * 0.88f, vy + sz * 2.38f)
@@ -499,33 +678,45 @@ class RemoteCanvasView @JvmOverloads constructor(
                 cursorPath.lineTo(vx + sz * 1.40f, vy + sz * 2.15f)
                 cursorPath.lineTo(vx + sz * 2.40f, vy + sz * 2.15f)
                 cursorPath.close()
+                shadowPath.set(cursorPath)
+                shadowPath.offset(1.2f * density, 1.8f * density)
+                canvas.drawPath(shadowPath, cursorShadowPaint)
                 canvas.drawPath(cursorPath, cursorFill)
                 canvas.drawPath(cursorPath, cursorStroke)
             }
         }
 
-        // Hiển thị rõ nét HUD phím & chuột đang thao tác ở PC
+        // Hiển thị HUD phím đang thao tác ở PC
         if (srvKeyBadge.isNotEmpty()) {
             val label = "⌨ PC: $srvKeyBadge"
             val tw = hudTextPaint.measureText(label)
-            val px = 12f * density
-            val py = 7f * density
+            val px = 11f * density
+            val py = 6f * density
             val bw = tw + px * 2f
             val bh = hudTextPaint.textSize + py * 2f
             val bx = (width - bw) * 0.5f
-            val by = (height - bh - 14f * density).coerceAtLeast(8f * density)
+            val by = (height - bh - 12f * density).coerceAtLeast(8f * density)
             hudRect.set(bx, by, bx + bw, by + bh)
-            canvas.drawRoundRect(hudRect, 12f * density, 12f * density, hudBgPaint)
-            canvas.drawRoundRect(hudRect, 12f * density, 12f * density, hudBorderPaint)
+            canvas.drawRoundRect(hudRect, 11f * density, 11f * density, hudBgPaint)
+            canvas.drawRoundRect(hudRect, 11f * density, 11f * density, hudBorderPaint)
             val fm = hudTextPaint.fontMetrics
             val ty = by + (bh - (fm.descent - fm.ascent)) * 0.5f - fm.ascent
             canvas.drawText(label, bx + px, ty, hudTextPaint)
+        }
+
+        // Viền sáng mảnh nhận diện máy đang Active khi Chia đôi 2 máy trên màn 12.7"
+        if (showActiveBorder) {
+            val half = activeBorderPaint.strokeWidth * 0.5f
+            borderRect.set(half, half, width - half, height - half)
+            canvas.drawRect(borderRect, activeBorderPaint)
         }
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         lastLocalInputMs = System.currentTimeMillis()
-        // Nếu sự kiện đến từ chuột vật lý khi chưa khóa Pointer Capture -> xử lý chuẩn chuột, khóa lại ngay và không gây Back!
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            onActivated?.invoke()
+        }
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
             (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
         ) {
@@ -611,7 +802,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                             panX += dx
                             panY += dy
                             clampPan()
-                            invalidate()
+                            postInvalidateOnAnimation()
                         } else if (!viewOnly) {
                             val stepPx = (18f / scrollSpeed.coerceAtLeast(0.5f)) * density
                             twoFingerScrollAccY += dy
@@ -660,7 +851,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                         curY = (curY + ddy * gain).coerceIn(0f, (remoteSh - 1).toFloat())
                         autoPanFollowCursor()
                         onMouseMove?.invoke(curX.toInt(), curY.toInt())
-                        invalidate()
+                        postInvalidateOnAnimation()
                     } else {
                         val (rx, ry) = viewToRemote(ev.x, ev.y)
                         curX = rx.toFloat()
@@ -709,7 +900,7 @@ class RemoteCanvasView @JvmOverloads constructor(
                         onTapCompleted?.invoke()
                     }
                 }
-                if (isolatePeripherals) requestHwPointerLock()
+                if (isolatePeripherals && isActiveSession) requestHwPointerLock()
                 multiTouch = false
             }
 
